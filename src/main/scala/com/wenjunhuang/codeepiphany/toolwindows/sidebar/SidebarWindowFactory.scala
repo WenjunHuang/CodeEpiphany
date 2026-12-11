@@ -4,6 +4,8 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.wm.impl.content.ToolWindowContentUi
 import com.intellij.openapi.wm.{ToolWindow, ToolWindowManager}
+import com.wenjunhuang.codeepiphany.services.{ AuthService, ChallengeRepository, IntelliJWebPreviewOpener }
+import com.wenjunhuang.codeepiphany.services.submission.SubmissionHistoryQuery
 import com.wenjunhuang.codeepiphany.toolwindows.sidebar.SidebarWindowFactory.*
 import com.wenjunhuang.codeepiphany.toolwindows.sidebar.description.ChallengeDescriptionPresenter
 import com.wenjunhuang.codeepiphany.toolwindows.sidebar.notes.NotesListPresenter
@@ -16,8 +18,24 @@ class SidebarWindowFactory extends ToolWindowFactoryBridge {
     val cm = toolWindow.getContentManager
     val cf = cm.getFactory
 
+    val authService = AuthService.getInstance(project)
+    val submissionHistoryQuery = SubmissionHistoryQuery(
+      ChallengeRepository.getInstance(project).getDSLContextResource
+    )
     val descriptionPresenter = ChallengeDescriptionPresenter(project)
-    val submissionPresenter  = SubmissionPresenter(project)
+    val submissionPresenter = SubmissionPresenter(
+      project,
+      submissionHistoryQuery,
+      detail =>
+        Option.when(authService.isLoggedIn(detail.dojo)) { url =>
+          IntelliJWebPreviewOpener.openInEditorAndForget(
+            project,
+            detail.dojo,
+            url,
+            detail.dojoSubmissionId.getOrElse(detail.id.value.toString)
+          )
+        }
+    )
     val notesPresenter       = NotesListPresenter(project)
     val solutionsPresenter   = SolutionsPresenter(project)
 

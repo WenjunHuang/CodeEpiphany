@@ -6,7 +6,7 @@ import com.intellij.openapi.util.text.StringUtil
 import com.wenjunhuang.codeepiphany.atcoder.models.*
 import com.wenjunhuang.codeepiphany.atcoder.settings.AtCoderSettingsConfigurable.ATCODER_LANGUAGES_REVERSE
 import com.wenjunhuang.codeepiphany.model.{ ApiError, CodeDojo, SubmissionResult }
-import com.wenjunhuang.codeepiphany.services.http.HttpClientManager
+import com.wenjunhuang.codeepiphany.services.http.{ CookieStore, HttpClientManager }
 import com.wenjunhuang.codeepiphany.settings.ChallengeSettings
 import fs2.Stream
 import io.circe.JsonObject
@@ -15,6 +15,7 @@ import org.http4s.client.{ Client, UnexpectedStatus }
 import org.http4s.implicits.uri
 import org.http4s.{ Method, UrlForm }
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Element
 import org.typelevel.ci.CIString
 
 import scala.concurrent.duration.*
@@ -36,14 +37,20 @@ trait AtCoderApi {
   ): Stream[IO, AtCoderSubmissionResponse]
 }
 
-object AtCoderApi extends AtCoderApi with Http4sClientDsl[IO] {
+private final class HttpAtCoderApi(
+  httpClientManager: HttpClientManager,
+  pollInterval: FiniteDuration
+) extends AtCoderApi
+    with Http4sClientDsl[IO] {
+  require(pollInterval >= Duration.Zero, s"pollInterval must be non-negative, got $pollInterval")
+
   override def checkLogin(): IO[Boolean] = useClient { client =>
     client
       .expect[String](uri"https://atcoder.jp/settings")
       .map { content =>
         !Jsoup.parse(content).select("#main-container #user-nav-tabs").isEmpty
       }
-      .handleErrorWith { case status: UnexpectedStatus =>
+      .handleErrorWith { case _: UnexpectedStatus =>
         IO.pure(false)
       }
   }
@@ -81,7 +88,10 @@ object AtCoderApi extends AtCoderApi with Http4sClientDsl[IO] {
             }
         }
         .traverse(identity)
-        .map(_.getOrElse(throw ApiError.NotFound(CodeDojo.AtCoder, "User info not found")))
+        .flatMap {
+          case Some(userInfo) => IO.pure(userInfo)
+          case None           => IO.raiseError(ApiError.NotFound(CodeDojo.AtCoder, "User info not found"))
+        }
     }
   }
 
@@ -123,35 +133,13 @@ object AtCoderApi extends AtCoderApi with Http4sClientDsl[IO] {
                 .select("h3")
                 .asScala
                 .filter(_.text().contains("入力例"))
-                .map(_.nextElementSibling())
-                .map { el =>
-                  if (el.tagName().toUpperCase == "PRE") {
-                    el
-                  } else if (el.tagName().toUpperCase == "DIV") {
-                    el.nextElementSibling()
-                  } else if (el.childrenSize() >= 3) {
-                    el.children().get(2)
-                  } else {
-                    el.children().get(0)
-                  }
-                }
+                .flatMap(extractSampleElement)
                 .toSeq
               val outputs = doc
                 .select("h3")
                 .asScala
                 .filter(_.text().contains("出力例"))
-                .map(_.nextElementSibling())
-                .map { el =>
-                  if (el.tagName().toUpperCase == "PRE") {
-                    el
-                  } else if (el.tagName().toUpperCase == "DIV") {
-                    el.nextElementSibling()
-                  } else if (el.childrenSize() >= 3) {
-                    el.children().get(2)
-                  } else {
-                    el.children().get(0)
-                  }
-                }
+                .flatMap(extractSampleElement)
                 .toSeq
 
               val testCases = inputs
@@ -224,7 +212,7 @@ object AtCoderApi extends AtCoderApi with Http4sClientDsl[IO] {
       }
       .flatMap { (csrfToken, response) =>
         Stream
-          .repeatEval(Temporal[IO].sleep(2.second))
+          .repeatEval(Temporal[IO].sleep(pollInterval))
           .evalScan(response) { (lastResponse, _) => getSubmitAnswerResult(lastResponse, csrfToken) }
           .flatMap { response =>
             response.result match
@@ -237,8 +225,8 @@ object AtCoderApi extends AtCoderApi with Http4sClientDsl[IO] {
   private def getSubmitAnswerResult(
     oldResponse: AtCoderSubmissionResponse,
     csrfToken: String
-  ): IO[AtCoderSubmissionResponse] = {
-    HttpClientManager.getClient.use { client =>
+  ): IO[AtCoderSubmissionResponse] =
+    useClient { client =>
       client
         .expect[String](
           uri"https://atcoder.jp/contests" / oldResponse.contestId / "submissions" / oldResponse.submissionId
@@ -268,12 +256,20 @@ object AtCoderApi extends AtCoderApi with Http4sClientDsl[IO] {
         }
         .recoverWith {
           case e: UnexpectedStatus if e.status.code == 503 =>
-            Temporal[IO].sleep(2.second) >> getSubmitAnswerResult(oldResponse, csrfToken)
+            Temporal[IO].sleep(pollInterval) >> getSubmitAnswerResult(oldResponse, csrfToken)
         }
     }
-  }
 
-  private def useClient[A](f: Client[IO] => IO[A]): IO[A] = HttpClientManager.getClient.use(f)
+  private def useClient[A](f: Client[IO] => IO[A]): IO[A] = httpClientManager.getClient.use(f)
+
+  private def extractSampleElement(heading: Element): Option[Element] =
+    Option(heading.nextElementSibling()).flatMap { el =>
+      if el.tagName().equalsIgnoreCase("PRE") then Some(el)
+      else if el.tagName().equalsIgnoreCase("DIV") then Option(el.nextElementSibling())
+      else if el.childrenSize() >= 3 then Some(el.children().get(2))
+      else if el.childrenSize() >= 1 then Some(el.children().get(0))
+      else None
+    }
 
   private def judgeStatusToSubmissionResult(title: String, text: String): SubmissionResult = {
     if CIString(title) == CIString("Judging") then SubmissionResult.Processing
@@ -292,4 +288,49 @@ object AtCoderApi extends AtCoderApi with Http4sClientDsl[IO] {
       else if ciText.contains(CIString("WR")) then SubmissionResult.Processing
       else SubmissionResult.Failure
   }
+}
+
+object AtCoderApi extends AtCoderApi {
+  val DefaultPollInterval: FiniteDuration = 2.seconds
+
+  private lazy val defaultInstance: AtCoderApi = apply(HttpClientManager)
+
+  def apply(httpClientManager: HttpClientManager): AtCoderApi =
+    apply(httpClientManager, DefaultPollInterval)
+
+  def apply(httpClientManager: HttpClientManager, pollInterval: FiniteDuration): AtCoderApi =
+    new HttpAtCoderApi(httpClientManager, pollInterval)
+
+  def apply(client: Client[IO], cookieStore: CookieStore): AtCoderApi =
+    apply(client, cookieStore, DefaultPollInterval)
+
+  def apply(client: Client[IO], cookieStore: CookieStore, pollInterval: FiniteDuration): AtCoderApi =
+    apply(HttpClientManager.fromClient(client, cookieStore), pollInterval)
+
+  override def checkLogin(): IO[Boolean] =
+    defaultInstance.checkLogin()
+
+  override def getUserInfo: IO[AtCoderUserInfo] =
+    defaultInstance.getUserInfo
+
+  override def getAllProblems: IO[List[AtCoderProblem]] =
+    defaultInstance.getAllProblems
+
+  override def getAllContests: IO[List[AtCoderContest]] =
+    defaultInstance.getAllContests
+
+  override def getAllProblemDifficulty: IO[Map[String, Int]] =
+    defaultInstance.getAllProblemDifficulty
+
+  override def getChallengeData(contestId: String, problemId: String): IO[Option[AtCoderChallengeData]] =
+    defaultInstance.getChallengeData(contestId, problemId)
+
+  override def submitAnswer(
+    contestId: String,
+    problemId: String,
+    languageId: String,
+    code: String,
+    getCSRFAndTurnstile: IO[(String, String)]
+  ): Stream[IO, AtCoderSubmissionResponse] =
+    defaultInstance.submitAnswer(contestId, problemId, languageId, code, getCSRFAndTurnstile)
 }

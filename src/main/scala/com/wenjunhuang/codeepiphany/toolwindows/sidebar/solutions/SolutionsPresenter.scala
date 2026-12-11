@@ -1,10 +1,10 @@
 package com.wenjunhuang.codeepiphany.toolwindows.sidebar.solutions
 
+import cats.effect.IO
 import cats.effect.std.Queue
-import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import com.intellij.openapi.Disposable
-import com.intellij.openapi.fileEditor.{FileEditorManagerEvent, FileEditorManagerListener}
+import com.intellij.openapi.fileEditor.{ FileEditorManagerEvent, FileEditorManagerListener }
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.util.ui.components.BorderLayoutPanel
@@ -13,10 +13,10 @@ import com.wenjunhuang.codeepiphany.model.newtypes.ChallengeId
 import com.wenjunhuang.codeepiphany.settings.ChallengeSettings
 import com.wenjunhuang.codeepiphany.toolwindows.sidebar.solutions.leetcode.LeetCodeSolutionPresenter
 import com.wenjunhuang.codeepiphany.toolwindows.sidebar.solutions.luogu.LuoGuSolutionPresenter
+import com.wenjunhuang.codeepiphany.utils.CancellableStream
 import com.wenjunhuang.codeepiphany.utils.syntax.*
 import com.wenjunhuang.codeepiphany.utils.walkaround.FileEditorManagerListenerBridge
 import fs2.Stream
-import fs2.concurrent.SignallingRef
 import org.typelevel.log4cats.LoggerFactory
 
 import javax.swing.JComponent
@@ -33,42 +33,26 @@ class SolutionsPresenter(private val myProject: Project) extends Disposable {
   @volatile
   private var myQueue: Option[Queue[IO, Option[(ChallengeId, CodeDojo)]]] = None
 
-  createQueryPipeline()
+  private val myQueueCancel = createQueryPipeline()
   Disposer.register(myProject, this)
 
   // 封装presenter信息的内部类
   private case class SolutionPresenterInfo(presenter: Disposable, view: JComponent, dojo: CodeDojo)
 
-  private def createQueryPipeline(): Unit = {
-    Stream
-      .eval((Queue.unbounded[IO, Option[(ChallengeId, CodeDojo)]], SignallingRef.of[IO, Boolean](false)).parTupled)
-      .flatMap { case (queue, initSignal) =>
+  private def createQueryPipeline() = {
+    val cancelToken = CancellableStream
+      .setup[(ChallengeId, CodeDojo), Unit](300.millis) { ctx =>
+        val (challengeId, dojo) = ctx.value
         Stream
-          .resource(Resource.make(IO.delay {
-            myQueue = Some(queue)
-          })(_ => IO.delay { myQueue = None }))
-          .flatMap { _ =>
-            Stream
-              .fromQueueNoneTerminated(queue)
-              .evalMapAccumulate(initSignal) { case (lastSignal, context) =>
-                lastSignal.set(true) *>
-                  SignallingRef
-                    .of[IO, Boolean](false)
-                    .map((_, context))
-              }
-              .debounce(300.millis)
-              .evalTap { (signal, context) =>
-                Stream.eval {
-                  (context match {
-                    case (challengeId, dojo) => showSolutions(challengeId, dojo)
-                  }).recoverWith { e => myLogger.error(e)("Failed to show solutions") }
-                }.interruptWhen(signal).compile.last
-              }
-          }
+          .eval(showSolutions(challengeId, dojo).recoverWith { e => myLogger.error(e)("Failed to show solutions") })
+          .interruptWhen(ctx.signal)
+          .compile
+          .drain
       }
-      .compile
-      .drain
-      .unsafeRunAndForget()
+      .evalMap(queue => IO.delay { myQueue = Some(queue) })
+      .onFinalize(IO.delay { myQueue = None })
+      .useForever
+      .unsafeRunCancelable()
 
     myProject.getMessageBus
       .connect(this)
@@ -89,6 +73,8 @@ class SolutionsPresenter(private val myProject: Project) extends Disposable {
           }
         }
       )
+
+    cancelToken
   }
 
   /** 统一的解决方案展示方法，根据CodeDojo类型创建对应的presenter
@@ -165,5 +151,6 @@ class SolutionsPresenter(private val myProject: Project) extends Disposable {
   override def dispose(): Unit = {
     cleanupCurrentPresenter()
     myQueue.foreach(_.offer(None).unsafeRunAndForget())
+    myQueueCancel()
   }
 }

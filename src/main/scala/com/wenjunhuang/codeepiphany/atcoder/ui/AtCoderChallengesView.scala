@@ -32,14 +32,18 @@ import com.wenjunhuang.codeepiphany.atcoder.settings.AtCoderSettings
 import com.wenjunhuang.codeepiphany.model.Actions.ATCODER_TITLE_TOOLBAR_GROUP
 import com.wenjunhuang.codeepiphany.model.CodeDojo
 import com.wenjunhuang.codeepiphany.model.CodeDojo.AtCoder
-import com.wenjunhuang.codeepiphany.services.{ console, AskForLoginResult, AuthService, BaseChallengesView }
-import com.wenjunhuang.codeepiphany.services.http.HttpClientManager
+import com.wenjunhuang.codeepiphany.services.{
+  AskForLoginResult,
+  AuthService,
+  BaseChallengesView,
+  IntelliJWebPreviewOpener,
+  console
+}
 import com.wenjunhuang.codeepiphany.utils.actions.DataSink
 import com.wenjunhuang.codeepiphany.utils.extensions.*
 import com.wenjunhuang.codeepiphany.utils.syntax.*
 import com.wenjunhuang.codeepiphany.utils.ui.UnauthenticatedView
 import com.wenjunhuang.codeepiphany.utils.AsyncAvatarLoader
-import com.wenjunhuang.codeepiphany.vfs.WebPreviewVirtualFile
 
 class AtCoderChallengesView(private val myProject: Project) extends BaseChallengesView[AtCoderUI] {
   private val myUnauthenticatedView =
@@ -133,20 +137,12 @@ class AtCoderChallengesView(private val myProject: Project) extends BaseChalleng
     override def action: () => Unit = { () =>
       AuthService.getInstance(myProject).getLoginUserInfo(CodeDojo.AtCoder) match {
         case Some(AtCoderUserInfo(nickName, _)) =>
-          HttpClientManager
-            .getCookiesForHost(CodeDojo.AtCoder.domain)
-            .flatMap { cookies =>
-              IO.delay {
-                val file = new WebPreviewVirtualFile(
-                  s"https://atcoder.jp/users/${nickName}",
-                  CodeDojo.AtCoder.domain.toString,
-                  cookies,
-                  CodeDojo.AtCoder.show
-                )
-                WebPreviewVirtualFile.openEditor(file, myProject)
-              }.evalOnEDTWithWrite()
-            }
-            .unsafeRunAndForget()
+          IntelliJWebPreviewOpener.openInEditorAndForget(
+            myProject,
+            CodeDojo.AtCoder,
+            s"https://atcoder.jp/users/$nickName",
+            CodeDojo.AtCoder.show
+          )
         case _ =>
       }
     }

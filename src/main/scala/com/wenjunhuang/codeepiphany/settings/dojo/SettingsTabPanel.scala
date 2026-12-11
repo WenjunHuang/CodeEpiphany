@@ -64,6 +64,8 @@ class SettingsTabPanel(
 
   override def reset(@NotNull settings: BaseCodeDojoSettings.CodeDojoSettingsState): Unit = {
     myTabs.removeAllTabs()
+    myLanguagesPanels.values.foreach(Disposer.dispose)
+    myLanguagesPanels.clear()
     myTabs.addTab(myInitTab)
     myGeneralSettingsPanel.reset(settings)
     settings.languageSettings.forEach(this.addNewLanguageSetting)
@@ -93,25 +95,17 @@ class SettingsTabPanel(
 
   @throws[ConfigurationException]
   override def apply(settings: BaseCodeDojoSettings.CodeDojoSettingsState): Unit = {
-    val states = new util.ArrayList[BaseCodeDojoSettings.LanguageSettingsState]
-    boundary {
-      myGeneralSettingsPanel.apply(settings)
-      for ((key, value) <- myLanguagesPanels) {
-        try {
-          val state = new BaseCodeDojoSettings.LanguageSettingsState
-          value.apply(state)
-          states.add(state)
-        } catch {
-          case e: ConfigurationException =>
-            val tab = myTabs.findInfo(key)
-            assert(tab != null)
-            myTabs.select(tab, true)
-            boundary.break()
-        }
-      }
-      settings.languageSettings = states
-      myProject.getMessageBus.syncPublisher(CodeEpiphanySettings.TOPIC).changed()
-    }
+    SettingsTabPanel.applySettings(
+      settings = settings,
+      languagePanels = myLanguagesPanels.toSeq,
+      applyLanguagePanel = (panel, state) => panel.apply(state),
+      applyGeneralSettings = myGeneralSettingsPanel.apply,
+      onInvalidLanguageTab = key => {
+        val tab = myTabs.findInfo(key)
+        if tab != null then myTabs.select(tab, true)
+      },
+      onApplied = () => myProject.getMessageBus.syncPublisher(CodeEpiphanySettings.TOPIC).changed()
+    )
   }
 
   override def getComponent: JComponent = rootPanel
@@ -120,9 +114,9 @@ class SettingsTabPanel(
       extends DumbAwareAction("Close", "Close", AllIcons.Actions.Close) {
     override def actionPerformed(e: AnActionEvent): Unit = {
       val langVer = (myLanguage, myLanguageVersion)
-      myLanguagesPanels.remove(langVer)
+      myLanguagesPanels.remove(langVer).foreach(Disposer.dispose)
       val tab = myTabs.findInfo(langVer)
-      myTabs.removeTab(tab)
+      if tab != null then myTabs.removeTab(tab)
     }
     override def update(e: AnActionEvent): Unit = {
       e.getPresentation.setEnabledAndVisible(true)
@@ -145,5 +139,33 @@ class SettingsTabPanel(
       e.getPresentation.setEnabledAndVisible(!languages.contains((myLanguage, myLanguageVersion)))
     }
     override def getActionUpdateThread = ActionUpdateThread.EDT
+  }
+}
+
+object SettingsTabPanel {
+  @throws[ConfigurationException]
+  def applySettings[P](
+    settings: BaseCodeDojoSettings.CodeDojoSettingsState,
+    languagePanels: Seq[((Language, LanguageVersion), P)],
+    applyLanguagePanel: (P, BaseCodeDojoSettings.LanguageSettingsState) => Unit,
+    applyGeneralSettings: BaseCodeDojoSettings.CodeDojoSettingsState => Unit,
+    onInvalidLanguageTab: ((Language, LanguageVersion)) => Unit,
+    onApplied: () => Unit
+  ): Unit = {
+    val states = new util.ArrayList[BaseCodeDojoSettings.LanguageSettingsState]()
+    for ((key, panel) <- languagePanels) {
+      try {
+        val state = new BaseCodeDojoSettings.LanguageSettingsState
+        applyLanguagePanel(panel, state)
+        states.add(state)
+      } catch {
+        case e: ConfigurationException =>
+          onInvalidLanguageTab(key)
+          throw e
+      }
+    }
+    applyGeneralSettings(settings)
+    settings.languageSettings = states
+    onApplied()
   }
 }

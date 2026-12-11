@@ -1,119 +1,45 @@
 package com.wenjunhuang.codeepiphany.codeforces.services
 
 import cats.effect.IO
-import cats.syntax.all.*
 import com.intellij.openapi.project.Project
-import com.wenjunhuang.codeepiphany.PluginBundle
+import com.intellij.openapi.vfs.VirtualFile
 import com.wenjunhuang.codeepiphany.codeforces.models.CodeForcesSubmissionResponse
 import com.wenjunhuang.codeepiphany.codeforces.settings.CodeForcesSettingsConfigurable
 import com.wenjunhuang.codeepiphany.database.Tables.{ CHALLENGE, CHALLENGE_LANGUAGE, CODEFORCES_CHALLENGE }
-import com.wenjunhuang.codeepiphany.model.CodeDojo.CodeForces
+import com.wenjunhuang.codeepiphany.model.{ CodeDojo, Language, LanguageVersion }
 import com.wenjunhuang.codeepiphany.model.newtypes.SubmissionId
-import com.wenjunhuang.codeepiphany.model.{ CodeDojo, Language, LanguageVersion, SubmissionResult }
-import com.wenjunhuang.codeepiphany.services.{
-  console,
-  BaseSubmissionService,
-  ChallengeRepository,
-  WebViewStyleProvider
+import com.wenjunhuang.codeepiphany.services.IntelliJWebPreviewOpener
+import com.wenjunhuang.codeepiphany.services.submission.{
+  BrowserVerificationRequest,
+  IntelliJSubmissionPipeline,
+  SubmissionAdapter,
+  SubmissionUiPort,
+  SubmissionUpdate
 }
 import com.wenjunhuang.codeepiphany.settings.ChallengeSettings.ChallengeSettingsStateItem
+import fs2.Stream
 import org.jooq.{ DSLContext, Record }
 import org.typelevel.ci.CIString
 
 import scala.jdk.OptionConverters.*
-import com.intellij.execution.filters.HyperlinkInfo
-import com.intellij.openapi.application.{ ApplicationManager, ModalityState }
-import com.intellij.openapi.ui.DialogBuilder
-import com.intellij.openapi.util.Disposer
-import com.intellij.ui.jcef.{ JBCefBrowserBase, JBCefCookie, JBCefJSQuery }
-import com.wenjunhuang.codeepiphany.services.console.MessageSeg
-import com.wenjunhuang.codeepiphany.services.http.HttpClientManager
-import com.wenjunhuang.codeepiphany.utils.extensions.webRgba
-import com.wenjunhuang.codeepiphany.utils.jcef.BaseJCefWebView
-import com.wenjunhuang.codeepiphany.vfs.WebPreviewVirtualFile
-import com.wenjunhuang.codeepiphany.utils.syntax.*
-import org.cef.browser.{ CefBrowser, CefFrame }
-import org.cef.handler.CefLoadHandlerAdapter
-import org.cef.network.CefRequest
 
-import java.util.concurrent.CancellationException
+final case class CodeForcesSubmissionRequest(
+  contestId: Long,
+  index: String,
+  problemSetName: Option[String],
+  language: Language,
+  langVer: LanguageVersion,
+  programTypeId: String
+)
 
-class CodeForcesSubmissionService(project: Project) extends BaseSubmissionService(project, CodeForces) {
-  override type SubmissionRequest  = CFRequest
-  override type SubmissionResponse = CodeForcesSubmissionResponse
+final class CodeForcesSubmissionAdapter(api: CodeForcesApi = CodeForcesApi) extends SubmissionAdapter {
+  override type Request  = CodeForcesSubmissionRequest
+  override type Response = CodeForcesSubmissionResponse
 
-  override protected def prepareSubmissionRequest(item: ChallengeSettingsStateItem): IO[CFRequest] =
-    ChallengeRepository
-      .getInstance(myProject)
-      .getDSLContextResource
-      .use { client => IO.delay(createCFRequest(item, client)) }
+  override val codeDojo: CodeDojo = CodeDojo.CodeForces
 
-  override protected def updateSpecificSubmissionRecord(
-    dsl: DSLContext,
-    submissionId: SubmissionId,
-    response: CodeForcesSubmissionResponse
-  ): SubmissionResponseInfo = SubmissionResponseInfo(response.result, response.message, response.submissionId.toString)
-
-  override protected def callApi(
-    basicInfo: CFRequest,
-    processedCode: String
-  ): fs2.Stream[IO, CodeForcesSubmissionResponse] =
-    CodeForcesApi.submitAnswer(
-      basicInfo.contestId,
-      basicInfo.index,
-      basicInfo.problemSetName,
-      basicInfo.programTypeId,
-      processedCode,
-      getCSRFAndCloudflare(basicInfo)
-    )
-
-  override protected def reportSubmitResult(
-    basicInfo: SubmissionRequest,
-    submissionId: SubmissionId,
-    processedCode: String,
-    lastResponseInfo: SubmissionResponseInfo,
-    lastResponse: CodeForcesSubmissionResponse
-  ): IO[Unit] = {
-    lastResponseInfo.result match
-      case SubmissionResult.Success =>
-        console.info(
-          project,
-          CodeForces,
-          MessageSeg.Hyperlink(
-            PluginBundle.message("submissionResult.viewDetails"),
-            { link =>
-              CodeForcesSubmissionService.showSubmissionDetails(
-                project,
-                basicInfo.problemSetName,
-                basicInfo.contestId.toString,
-                lastResponse.submissionId.toString
-              )
-            }
-          ),
-          "\n",
-          PluginBundle.message("submission.passed") + "\n${lastResponse.message}"
-        )
-      case _ =>
-        console.error(
-          project,
-          MessageSeg.Hyperlink(
-            PluginBundle.message("submissionResult.viewDetails"),
-            { link =>
-              CodeForcesSubmissionService.showSubmissionDetails(
-                project,
-                basicInfo.problemSetName,
-                basicInfo.contestId.toString,
-                lastResponse.submissionId.toString
-              )
-            }
-          ),
-          "\n",
-          s"${lastResponseInfo.result.show}\n${lastResponse.message}"
-        )
-  }
-
-  private def createCFRequest(item: ChallengeSettingsStateItem, client: DSLContext): CFRequest = {
-    client
+  override def prepareRequest(dsl: DSLContext, item: ChallengeSettingsStateItem): CodeForcesSubmissionRequest =
+    dsl
       .select(
         CHALLENGE.DOJOID,
         CODEFORCES_CHALLENGE.CONTESTID,
@@ -130,163 +56,97 @@ class CodeForcesSubmissionService(project: Project) extends BaseSubmissionServic
       .where(CHALLENGE.ID.eq(item.challengeId).and(CHALLENGE_LANGUAGE.ID.eq(item.challengeLanguageId)))
       .fetchOptional()
       .toScala
-      .flatMap(parseCodeForcesRecord)
+      .flatMap(parseRecord)
       .getOrElse(throw new IllegalStateException("Cannot find challenge data"))
-  }
 
-  private def parseCodeForcesRecord(record: Record): Option[CFRequest] = {
+  override def submit(
+    request: CodeForcesSubmissionRequest,
+    processedCode: String,
+    ui: SubmissionUiPort
+  ): Stream[IO, CodeForcesSubmissionResponse] =
+    api.submitAnswer(
+      request.contestId,
+      request.index,
+      request.problemSetName,
+      request.programTypeId,
+      processedCode,
+      ui.requestBrowserVerification(CodeForcesSubmissionAdapter.turnstileVerificationRequest)
+        .flatMap(CodeForcesSubmissionAdapter.parseTurnstilePayload)
+    )
+
+  override def persistResponse(
+    dsl: DSLContext,
+    submissionId: SubmissionId,
+    response: CodeForcesSubmissionResponse
+  ): SubmissionUpdate =
+    SubmissionUpdate(response.result, response.message, response.submissionId.toString)
+
+  override def submissionDetailUrl(request: CodeForcesSubmissionRequest, dojoSubmissionId: String): Option[String] =
+    Option.when(dojoSubmissionId.nonEmpty)(
+      CodeForcesSubmissionAdapter.detailUrl(request.problemSetName, request.contestId.toString, dojoSubmissionId)
+    )
+
+  private def parseRecord(record: Record): Option[CodeForcesSubmissionRequest] =
     for {
       contestId <- Option(record.get(CODEFORCES_CHALLENGE.CONTESTID)).map(_.toLong)
       index     <- Option(record.get(CODEFORCES_CHALLENGE.INDEX))
       problemset = Option(record.get(CODEFORCES_CHALLENGE.PROBLEMSETNAME))
       language <- Language.fromCIString(CIString(record.get(CHALLENGE_LANGUAGE.LANGUAGE)))
       langVer = LanguageVersion.fromString(record.get(CHALLENGE_LANGUAGE.LANGUAGEVERSION))
-      programTypeId <- resolveProgramType(language, langVer)
-    } yield CFRequest(contestId, index, problemset, language, langVer, programTypeId)
-  }
-  private def resolveProgramType(language: Language, version: LanguageVersion): Option[String] =
-    CodeForcesSettingsConfigurable.CODEFORCES_LANGUAGES.get((language, version))
-
-  private def getCSRFAndCloudflare(request: CFRequest): IO[(String, String,String,String)] = {
-    HttpClientManager
-      .getCookiesForHost(CodeDojo.CodeForces.domain)
-      .flatMap { cookies =>
-        IO.async_[(String, String, String, String)] { cb =>
-          val dialog           = DialogBuilder(myProject)
-          val browserComponent = BaseJCefWebView.createDefaultBrowser()
-
-          val jsQuery = JBCefJSQuery.create(browserComponent.asInstanceOf[JBCefBrowserBase])
-          jsQuery.addHandler { (s: String) =>
-            val (csrf, turnstile, ftaa, bfaa) = s.split(",") match {
-              case Array(c, t, f, b) => (c, t, f, b)
-              case _                 => throw new IllegalArgumentException("Invalid CSRF and Turnstile response format")
-            }
-            ApplicationManager.getApplication.invokeLater(
-              { () =>
-                dialog.getDialogWrapper.close(0, true)
-                cb(Right((csrf, turnstile, ftaa, bfaa)))
-              },
-              ModalityState.any()
-            )
-            JBCefJSQuery.Response(null)
-          }
-
-          browserComponent.getJBCefClient
-            .addLoadHandler(
-              new CefLoadHandlerAdapter {
-                override def onLoadStart(
-                  browser: CefBrowser,
-                  frame: CefFrame,
-                  transitionType: CefRequest.TransitionType
-                ): Unit = {
-                  if (frame.isMain) {
-                    ApplicationManager.getApplication.invokeLater(
-                      new Runnable {
-                        override def run(): Unit = {
-                          browserComponent.getComponent.setVisible(false)
-                        }
-                      },
-                      ModalityState.any()
-                    )
-                  }
-                }
-                override def onLoadEnd(browser: CefBrowser, frame: CefFrame, httpStatusCode: Int): Unit = {
-                  if (frame.isMain) {
-                    // language=JavaScript
-                    val js =
-                      s"""
-                         |document.documentElement.style = "overflow: hidden;";
-                         |const node = document.querySelector("div.turnstile-container");
-                         |if (node != null) {
-                         |   node.parentElement.removeChild(node);
-                         |   const mask = document.createElement("div");
-                         |   mask.setAttribute("id","cf-turnstile-mask");
-                         |   mask.style = "position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background-color: ${WebViewStyleProvider.DEFAULT.panelBackground
-                          .webRgba(1.0)}; z-index: 9999;display: flex; align-items: center; justify-content: center;";
-                         |   document.body.append(mask);
-                         |   const csrf = document.querySelector("input[name='csrf_token']").value;
-                         |   const ftaa = window._ftaa;
-                         |   const bfaa = window._bfaa;
-                         |   turnstile.render('#cf-turnstile-mask', {
-                         |      sitekey: '0x4AAAAAACDz1ltMYNJCAQZS',
-                         |      theme: ${if (WebViewStyleProvider.DEFAULT.isDarkMode) "'dark'" else "'light'"},
-                         |      callback: function(turnstile) {
-                         |        const result = csrf + "," + turnstile + "," + ftaa + "," + bfaa;
-                         |        console.log("CSRF,Turnstile,FTAA,BFAA result: " , result);
-                         |        ${jsQuery.inject("result")}
-                         |   }});
-                         |}
-                         |""".stripMargin
-                    browser.executeJavaScript(js, browser.getURL, 0)
-                    ApplicationManager.getApplication.invokeLater(
-                      new Runnable {
-                        override def run(): Unit = {
-                          browserComponent.getComponent.setVisible(true)
-                        }
-                      },
-                      ModalityState.any()
-                    )
-                  }
-                }
-              },
-              browserComponent.getCefBrowser
-            )
-
-          cookies.foreach { cookie =>
-            val jbcefCookie =
-              JBCefCookie(cookie.getName, cookie.getValue, CodeDojo.CodeForces.domain.toString, "/", true, false)
-            browserComponent.getJBCefCookieManager
-              .setCookie(s"https://${CodeDojo.CodeForces.domain.toString}/problemset/submit", jbcefCookie)
-              .cancel(true)
-          }
-
-          browserComponent.getComponent.setBackground(WebViewStyleProvider.DEFAULT.panelBackground)
-          dialog
-            .centerPanel(browserComponent.getComponent)
-          dialog.setTitle(PluginBundle.message("atcoder.cloudflare.turnstile"))
-          dialog.addCancelAction()
-          dialog.getDialogWrapper.setSize(400, 400)
-
-          Disposer.register(browserComponent, jsQuery)
-          Disposer.register(dialog, browserComponent)
-          browserComponent.loadURL(s"https://${CodeDojo.CodeForces.domain.toString}/problemset/submit")
-
-          if !dialog.showAndGet() then
-            cb(Left(CancellationException(PluginBundle.message("atcoder.cloudflare.cancelled"))))
-        }
-      }
-      .evalOnEDTDefault()
-  }
-
-  case class CFRequest(
-    contestId: Long,
-    index: String,
-    problemSetName: Option[String],
-    language: Language,
-    langVer: LanguageVersion,
-    programTypeId: String
-  )
+      programTypeId <- CodeForcesSettingsConfigurable.CODEFORCES_LANGUAGES.get((language, langVer))
+    } yield CodeForcesSubmissionRequest(contestId, index, problemset, language, langVer, programTypeId)
 }
+
+object CodeForcesSubmissionAdapter {
+  val TurnstileTitleKey     = "codeforces.cloudflare.turnstile"
+  val TurnstileCancelledKey = "codeforces.cloudflare.cancelled"
+  val TurnstileSiteKey      = "0x4AAAAAACDz1ltMYNJCAQZS"
+
+  def detailUrl(problemSetName: Option[String], contestId: String, submissionId: String): String =
+    problemSetName
+      .map(name => s"https://${CodeDojo.CodeForces.domain.toString}/problemsets/$name/submission/$contestId/$submissionId")
+      .getOrElse(s"https://${CodeDojo.CodeForces.domain.toString}/problemset/submission/$contestId/$submissionId")
+
+  def turnstileVerificationRequest: BrowserVerificationRequest =
+    BrowserVerificationRequest.cloudflareTurnstile(
+      dojo = CodeDojo.CodeForces,
+      submitPageUrl = s"https://${CodeDojo.CodeForces.domain.toString}/problemset/submit",
+      titleKey = TurnstileTitleKey,
+      cancelledKey = TurnstileCancelledKey,
+      containerSelector = "div.turnstile-container",
+      siteKey = TurnstileSiteKey,
+      extraPreludeJs = "const ftaa = window._ftaa;\n   const bfaa = window._bfaa;",
+      resultExprJs = """csrf + "," + turnstile + "," + ftaa + "," + bfaa""",
+      logLabel = "CSRF,Turnstile,FTAA,BFAA result: "
+    )
+
+  def parseTurnstilePayload(payload: String): IO[(String, String, String, String)] =
+    payload.split(",", -1) match {
+      case Array(csrf, turnstile, ftaa, bfaa) if csrf.nonEmpty && turnstile.nonEmpty =>
+        IO.pure((csrf, turnstile, ftaa, bfaa))
+      case _ =>
+        IO.raiseError(new IllegalArgumentException("Invalid CSRF and Turnstile response format"))
+    }
+}
+
+class CodeForcesSubmissionService(project: Project, api: CodeForcesApi = CodeForcesApi) {
+  private val adapter = new CodeForcesSubmissionAdapter(api)
+
+  def submitCode(vf: VirtualFile): IO[Unit] =
+    IntelliJSubmissionPipeline.submitVirtualFile(project, adapter, vf).void
+}
+
 object CodeForcesSubmissionService {
   def showSubmissionDetails(
     project: Project,
     problemSetName: Option[String],
     contestId: String,
     submissionId: String
-  ): Unit = {
-    val link = problemSetName
-      .map((name: String) =>
-        "https://codeforces.com/problemsets/" + name + "/submission/" + contestId + "/" + submissionId
-      )
-      .getOrElse("https://codeforces.com/problemset/submission/" + contestId + "/" + submissionId)
-    HttpClientManager
-      .getCookiesForHost(CodeForces.domain)
-      .flatMap { cookies =>
-        IO.delay {
-          val file = new WebPreviewVirtualFile(link, CodeForces.domain.toString, cookies, submissionId)
-          WebPreviewVirtualFile.openEditor(file, project)
-        }.evalOnEDTWithWrite()
-      }
-      .unsafeRunAndForget()
-  }
+  ): Unit =
+    IntelliJWebPreviewOpener.openInEditorAndForget(
+      project,
+      CodeDojo.CodeForces,
+      CodeForcesSubmissionAdapter.detailUrl(problemSetName, contestId, submissionId),
+      submissionId
+    )
 }

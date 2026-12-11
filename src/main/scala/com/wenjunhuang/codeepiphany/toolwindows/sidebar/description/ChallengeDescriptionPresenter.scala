@@ -13,8 +13,10 @@ import com.wenjunhuang.codeepiphany.database.Tables.CHALLENGE
 import com.wenjunhuang.codeepiphany.model.CodeDojo
 import com.wenjunhuang.codeepiphany.model.newtypes.ChallengeId
 import com.wenjunhuang.codeepiphany.services.ChallengeRepository
+import com.wenjunhuang.codeepiphany.services.webview.{ ChallengeDescriptionDocument, WebViewDocument }
 import com.wenjunhuang.codeepiphany.settings.ChallengeSettings
 import com.wenjunhuang.codeepiphany.settings.dojo.BaseCodeDojoSettings
+import com.wenjunhuang.codeepiphany.toolwindows.sidebar.WebViewPanel
 import com.wenjunhuang.codeepiphany.utils.BrowserUtils
 import com.wenjunhuang.codeepiphany.utils.syntax.*
 import com.wenjunhuang.codeepiphany.utils.walkaround.FileEditorManagerListenerBridge
@@ -28,7 +30,11 @@ import scala.jdk.OptionConverters.*
 class ChallengeDescriptionPresenter(private val myProject: Project) extends Disposable {
   private val logger            = Logger.getInstance(getClass)
   private val myLogger          = LoggerFactory.getLogger[IO]
-  private val myDescriptionView = ChallengeDescriptionView(this, myProject)
+  private val myDescriptionView = new WebViewPanel(
+    parentDisposable = this,
+    onLinkClicked = url => userClickedLink[IO](url).unsafeRunAndForget(),
+    initialDocument = WebViewDocument.ChallengeDescription(None)
+  )
 
   myProject.getMessageBus
     .connect(this)
@@ -73,9 +79,18 @@ class ChallengeDescriptionPresenter(private val myProject: Project) extends Disp
                 .map { _.getDescription }
             }.flatMap { record =>
               IO.delay {
-                record.map { description =>
-                  val customCSS = BaseCodeDojoSettings.getInstance(myProject, dojo).getState.descriptionCSS
-                  myDescriptionView.setDescription(Some(description, customCSS, dojo))
+                record.foreach { description =>
+                  val customCSS =
+                    Option(BaseCodeDojoSettings.getInstance(myProject, dojo).getState.descriptionCSS).getOrElse("")
+                  myDescriptionView.setChallengeDescription(
+                    Some(
+                      ChallengeDescriptionDocument(
+                        contentHtml = Option(description).getOrElse(""),
+                        customCss = customCSS,
+                        dojo = dojo
+                      )
+                    )
+                  )
                 }
               }.evalOnEDTDefault()
             }.void
@@ -83,7 +98,7 @@ class ChallengeDescriptionPresenter(private val myProject: Project) extends Disp
             myLogger.warn(e)("Error while fetching challenge description")
           }
         case None =>
-          IO.delay { myDescriptionView.setDescription(None) }
+          IO.delay { myDescriptionView.setChallengeDescription(None) }
             .evalOnEDTDefault()
             .handleErrorWith { e =>
               myLogger.warn(e)("Error while fetching challenge description")
@@ -112,7 +127,7 @@ class ChallengeDescriptionPresenter(private val myProject: Project) extends Disp
       myQueue.foreach(_.offer(challenge).unsafeRunAndForget())
   }
 
-  def getView: ChallengeDescriptionView = myDescriptionView
+  def getView: WebViewPanel = myDescriptionView
 
   override def dispose(): Unit = {
     logger.debug("DescriptionPresenter disposed")

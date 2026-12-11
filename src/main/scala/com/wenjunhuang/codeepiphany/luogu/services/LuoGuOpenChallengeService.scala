@@ -10,8 +10,8 @@ import com.wenjunhuang.codeepiphany.luogu.settings.{LuoGuSettings, LuoGuSettings
 import com.wenjunhuang.codeepiphany.model.*
 import com.wenjunhuang.codeepiphany.model.newtypes.CodeDojoChallengeId
 import com.wenjunhuang.codeepiphany.services.BaseOpenChallengeService
+import com.wenjunhuang.codeepiphany.services.template.ChallengeTemplateRenderer
 import com.wenjunhuang.codeepiphany.settings.dojo.BaseCodeDojoSettings
-import com.wenjunhuang.codeepiphany.utils.template.VelocityTool
 import org.jooq.DSLContext
 
 import com.wenjunhuang.codeepiphany.PluginBundle
@@ -45,7 +45,7 @@ class LuoGuOpenChallengeService(project: Project)
     )
     record.setDojo(CodeDojo.LuoGu.value)
     record.setDojoid(state.req.pid)
-    record.setSlug(VelocityTool.slugify(state.req.name))
+    record.setSlug(ChallengeTemplateRenderer.slugify(state.req.name))
     record.setTitle(state.req.name)
   }
 

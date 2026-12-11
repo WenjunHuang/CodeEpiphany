@@ -11,9 +11,15 @@ import com.wenjunhuang.codeepiphany.editor.actions.SolutionSelectionAction.SOLUT
 import com.wenjunhuang.codeepiphany.editor.actions.SubmitCodeAction.{SUBMITCODE_PROVIDER_KEY, SubmitCodeProvider}
 import com.wenjunhuang.codeepiphany.editor.actions.SurroundSubmissionRegionAction.SURROUND_PROVIDER_KEY
 import com.wenjunhuang.codeepiphany.editor.actions.TestCasesEditionAction.TESTCASES_PROVIDER_KEY
-import com.wenjunhuang.codeepiphany.editor.actions.{SolutionSelectionAction, SurroundSubmissionRegionAction, TestCasesEditionAction}
+import com.wenjunhuang.codeepiphany.editor.actions.{
+  SolutionSelectionAction,
+  SurroundSubmissionRegionAction,
+  TestCasesEditionAction
+}
 import com.wenjunhuang.codeepiphany.editor.extensions.ChallengeEditorProvider.FILEEDITOR_CODEDOJO_KEY
-import com.wenjunhuang.codeepiphany.model.{CodeDojo, Language, LanguageVersion}
+import com.wenjunhuang.codeepiphany.editor.services.runAcmLocalTestCaseFromDialog
+import com.wenjunhuang.codeepiphany.model.CodeDojo
+import com.wenjunhuang.codeepiphany.services.runner.{ AcmLocalTestRunner, IntelliJAcmRunConfigLauncher }
 import com.wenjunhuang.codeepiphany.settings.ChallengeSettings
 import com.wenjunhuang.codeepiphany.utils.walkaround.FileEditorProviderBridge
 import org.jdom.Element
@@ -86,9 +92,18 @@ class ChallengeEditorProvider extends FileEditorProviderBridge with DumbAware {
 
     // 配置提交代码提供者
     editorWrapper.putUserData(SUBMITCODE_PROVIDER_KEY, SubmitCodeProvider.createProvider(file, project, challenge.dojo))
-    if (challenge.dojo == CodeDojo.LeetCode || challenge.dojo == CodeDojo.LeetCodeCN) {
-      // 如果是 LeetCode 的挑战，配置测试代码
-      editorWrapper.putUserData(RUNTEST_PROVIDER_KEY, RunTestProvider.createProvider(file, project, challenge.dojo))
+    val acmRunner = IntelliJAcmRunConfigLauncher.runnerFor(project)
+    challenge.dojo match {
+      case CodeDojo.LeetCode | CodeDojo.LeetCodeCN =>
+        // 如果是 LeetCode 的挑战，配置远程测试代码
+        editorWrapper.putUserData(RUNTEST_PROVIDER_KEY, RunTestProvider.createProvider(file, project, challenge.dojo))
+      case dojo if AcmLocalTestRunner.isSupported(dojo, challenge.language) =>
+        // 如果是 ACM 挑战且语言支持本地运行，配置本地测试运行器
+        editorWrapper.putUserData(
+          RUNTEST_PROVIDER_KEY,
+          RunTestProvider.createAcmLocalProvider(file, project, dojo, challenge.language)
+        )
+      case _ =>
     }
     editorWrapper.putUserData(FILEEDITOR_CODEDOJO_KEY, challenge.dojo)
     editorWrapper.putUserData(
@@ -110,13 +125,13 @@ class ChallengeEditorProvider extends FileEditorProviderBridge with DumbAware {
           ChallengeSettings.getInstance(project).updateChallengeTestCases(file, testCases.asJava)
         }
 
-        override def getRunConfigurationTitle: String = file.getNameWithoutExtension
-
-        override def getLanguage: Language = challenge.language
-
-        override def getCodeDojo: CodeDojo = challenge.dojo
-
-        override def getSourceFile: String = file.getPath
+        override def getRunTestCaseCallback: Option[String => Unit] = {
+          if acmRunner.isAvailable(challenge.dojo, challenge.language) then
+            Some { input =>
+              runAcmLocalTestCaseFromDialog(file, project, challenge.dojo, challenge.language, input)
+            }
+          else None
+        }
       }
     )
 

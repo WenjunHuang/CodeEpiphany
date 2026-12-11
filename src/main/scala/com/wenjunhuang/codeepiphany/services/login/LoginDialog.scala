@@ -29,13 +29,14 @@ import com.intellij.openapi.ui.{ ComponentValidator, DialogPanel, DialogWrapper,
 import com.intellij.openapi.util.Disposer
 import com.intellij.ui.{ AnimatedIcon, DocumentAdapter, PopupHandler }
 import com.intellij.ui.components.{ JBScrollPane, JBTextArea }
-import com.intellij.ui.jcef.{ JBCefBrowser, JBCefBrowserBuilder }
+import com.intellij.ui.jcef.JBCefBrowser
 import com.intellij.ui.tabs.{ JBTabsEx, JBTabsFactory, TabInfo, TabsListener }
 import com.intellij.util.ui.JBUI
 
 import com.wenjunhuang.codeepiphany.PluginBundle
 import com.wenjunhuang.codeepiphany.model.CodeDojo
 import com.wenjunhuang.codeepiphany.services.{ AskForLoginResult, AuthService }
+import com.wenjunhuang.codeepiphany.services.webview.JcefBrowserFactory
 import com.wenjunhuang.codeepiphany.utils.actions.{ DataSink, UiDataProvider }
 import com.wenjunhuang.codeepiphany.utils.isDebug
 import com.wenjunhuang.codeepiphany.utils.syntax.*
@@ -212,18 +213,7 @@ class LoginDialog(
     }
 
   private def createBrowser(): JBCefBrowser = {
-    val builder = JBCefBrowserBuilder()
-    if isDebug then
-      builder
-        .setOffScreenRendering(false)
-        .setEnableOpenDevToolsMenuItem(true)
-    else
-      builder
-        .setOffScreenRendering(true)
-
-    val browser = builder
-      .setUrl(myCodeDojo.getLoginURL)
-      .build()
+    val browser = JcefBrowserFactory.createBrowser(Some(myCodeDojo.getLoginURL))
 
     enum CookieCheck {
       case Add(cookie: HttpCookie, content: String)

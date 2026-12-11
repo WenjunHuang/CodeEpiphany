@@ -1,33 +1,32 @@
 package com.wenjunhuang.codeepiphany.luogu.services
 
-import cats.effect.{IO, Temporal}
-import cats.implicits.*
+import cats.effect.{ IO, Temporal }
 import cats.syntax.all.*
+import com.vladsch.flexmark.ext.tables.TablesExtension
 import com.vladsch.flexmark.html.HtmlRenderer
 import com.vladsch.flexmark.parser.Parser
 import com.vladsch.flexmark.util.data.MutableDataSet
-import com.vladsch.flexmark.ext.tables.TablesExtension;
 import com.wenjunhuang.codeepiphany.luogu.models.*
 import com.wenjunhuang.codeepiphany.luogu.settings.LuoGuSettingsConfigurable.LUOGU_LANGUAGES_REVERSE
-import com.wenjunhuang.codeepiphany.model.{CodeDojo, OrderDirection, SubmissionResult}
-import com.wenjunhuang.codeepiphany.services.http.HttpClientManager
+import com.wenjunhuang.codeepiphany.model.{ CodeDojo, OrderDirection, SubmissionResult }
+import com.wenjunhuang.codeepiphany.services.http.{ CookieStore, HttpClientManager }
 import com.wenjunhuang.codeepiphany.settings.ChallengeSettings
-import com.wenjunhuang.codeepiphany.utils.extensions.*
-import com.wenjunhuang.codeepiphany.utils.syntax.*
 import fs2.Stream
 import io.circe.Json
 import io.circe.optics.JsonPath
 import io.circe.parser.*
 import io.circe.syntax.*
 import org.http4s.client.dsl.Http4sClientDsl
-import org.http4s.client.{Client, UnexpectedStatus}
+import org.http4s.client.{ Client, UnexpectedStatus }
 import org.http4s.headers.Referer
 import org.http4s.implicits.uri
-import org.http4s.{Headers, Method, Uri}
+import org.http4s.{ Headers, Method, Uri }
 import org.jsoup.Jsoup
+import retry.*
+import retry.ResultHandler.{ noop, retryOnAllErrors }
 import scodec.bits.ByteVector
 
-import java.net.{HttpCookie, URLDecoder}
+import java.net.HttpCookie
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
@@ -58,33 +57,53 @@ trait LuoGuApi {
   ): Stream[IO, LuoGuSubmissionResponse]
 }
 
-object LuoGuApi extends LuoGuApi with Http4sClientDsl[IO] {
+private final class HttpLuoGuApi(
+  httpClientManager: HttpClientManager,
+  pollInterval: FiniteDuration
+) extends LuoGuApi
+    with Http4sClientDsl[IO] {
+  require(pollInterval >= Duration.Zero, s"pollInterval must be non-negative, got $pollInterval")
 
-  private def useClient[A](fun: Client[IO] => IO[A]): IO[A] = HttpClientManager.getClient.use(fun)
+  private val C3vkRegex              = """(?s:.*C3VK=(\w+);.*)""".r
+  private val MaxAntiCrawlerAttempts = 5
+
+  private def useClient[A](fun: Client[IO] => IO[A]): IO[A] = httpClientManager.getClient.use(fun)
 
   private def commonHeaders(csrfToken: String): Headers =
     Headers("x-csrf-token" -> csrfToken, "x-requested-with" -> "XMLHttpRequest")
 
-  private def getCSRFTokenAndPassAntiCrawler: IO[String] =
-    useClient { client =>
-      client.expect[String](Uri.unsafeFromString(s"https://www.luogu.com.cn/")).flatMap { html =>
-        val regex = """(?s:.*C3VK=(\w+);.*)""".r
-        html match {
-          case regex(c3vk) =>
-            // 防爬机制
-            HttpClientManager.updateCookiesForHost(CodeDojo.LuoGu.domain, List(new HttpCookie("C3VK", c3vk)))
-              *> getCSRFTokenAndPassAntiCrawler
-          case _ =>
-            IO.delay {
-              val document = Jsoup.parse(html)
-              document.select("meta[name=csrf-token]").attr("content")
-            }
+  private def addIf(uri: Uri, cond: Boolean)(f: Uri => Uri): Uri =
+    if cond then f(uri) else uri
+
+  private def addOpt[A](uri: Uri, opt: Option[A])(f: (Uri, A) => Uri): Uri =
+    opt.fold(uri)(a => f(uri, a))
+
+  private def getCSRFTokenAndPassAntiCrawler: IO[String] = {
+    def loop(remainingAttempts: Int): IO[String] =
+      useClient { client =>
+        client.expect[String](Uri.unsafeFromString("https://www.luogu.com.cn/")).flatMap { html =>
+          html match {
+            case C3vkRegex(c3vk) =>
+              if remainingAttempts <= 0 then
+                IO.raiseError(new IllegalStateException("Exceeded maximum LuoGu C3VK anti-crawler attempts"))
+              else
+                // 防爬机制
+                httpClientManager.updateCookiesForHost(CodeDojo.LuoGu.domain, List(new HttpCookie("C3VK", c3vk)))
+                  *> loop(remainingAttempts - 1)
+            case _ =>
+              IO.delay {
+                val document = Jsoup.parse(html)
+                document.select("meta[name=csrf-token]").attr("content")
+              }
+          }
         }
       }
-    }
+
+    loop(MaxAntiCrawlerAttempts)
+  }
 
   override def checkLogin(): IO[Boolean] = useClient { client =>
-    getCSRFTokenAndPassAntiCrawler.flatMap { csrfToken =>
+    getCSRFTokenAndPassAntiCrawler.flatMap { _ =>
       client
         .expect[String](Uri.unsafeFromString("https://www.luogu.com.cn/user/setting?_contentOnly=1"))
         .map { html =>
@@ -93,7 +112,7 @@ object LuoGuApi extends LuoGuApi with Http4sClientDsl[IO] {
           if title == "用户设置 - 洛谷" || title == "Welcome - Luogu Spilopelia" then true
           else !doc.select("#app > h1").asScala.headOption.exists(_.text().contains("401"))
         }
-        .handleErrorWith { case status: UnexpectedStatus =>
+        .handleErrorWith { case _: UnexpectedStatus =>
           IO.pure(false)
         }
     }
@@ -116,8 +135,12 @@ object LuoGuApi extends LuoGuApi with Http4sClientDsl[IO] {
       )
     }
 
+    val problemTitle = JsonPath.root.data.problem.name.string
+      .getOption(json)
+      .orElse(JsonPath.root.data.problem.title.string.getOption(json))
+      .getOrElse("")
     val title =
-      s"# ${JsonPath.root.data.problem.pid.string.getOption(json).getOrElse("")} ${JsonPath.root.data.problem.title.string.getOption(json).getOrElse("")}"
+      s"# ${JsonPath.root.data.problem.pid.string.getOption(json).getOrElse("")} $problemTitle"
     val description =
       s"## 题目描述\n\n${processLatex(JsonPath.root.data.problem.content.description.string.getOption(json).getOrElse(""))}"
     val formatI =
@@ -156,7 +179,7 @@ object LuoGuApi extends LuoGuApi with Http4sClientDsl[IO] {
         .mkString("\n")
     val markdown = s"$title\n\n$limits\n\n$description\n\n$formatI\n\n$formatO\n\n$translation\n\n$samples\n\n$hint"
     val options  = new MutableDataSet()
-    options.set(Parser.EXTENSIONS,List(TablesExtension.create()).asJava)
+    options.set(Parser.EXTENSIONS, List(TablesExtension.create()).asJava)
     val parser   = Parser.builder(options).build()
     val renderer = HtmlRenderer.builder(options).build()
     val document = parser.parse(markdown)
@@ -189,7 +212,9 @@ object LuoGuApi extends LuoGuApi with Http4sClientDsl[IO] {
               val description = makeDescriptionHtml(json)
               (
                 JsonPath.root.data.problem.pid.string.getOption(json),
-                JsonPath.root.data.problem.name.string.getOption(json),
+                JsonPath.root.data.problem.name.string
+                  .getOption(json)
+                  .orElse(JsonPath.root.data.problem.title.string.getOption(json)),
                 JsonPath.root.data.problem.acceptLanguages.as[List[Int]].getOption(json),
                 JsonPath.root.data.problem.samples.arr.getOption(json)
               ).mapN { (pid, name, acceptLanguages, samples) =>
@@ -251,13 +276,13 @@ object LuoGuApi extends LuoGuApi with Http4sClientDsl[IO] {
     page: Int
   ): IO[(Int, List[LuoGuChallengeItem])] = useClient { client =>
     getCSRFTokenAndPassAntiCrawler.flatMap { csrfToken =>
-      val query = uri"https://www.luogu.com.cn/problem/list"
+      val baseQuery = uri"https://www.luogu.com.cn/problem/list"
         .withQueryParam("page", page)
         .withQueryParam("_contentOnly", "1")
-        .addOpt(difficulties)((u, d) => u.withQueryParam("difficulty", d.value.toString))
-        .addOpt(luoguType)((u, t) => u.withQueryParam("type", t.value))
-        .addIf(tags.nonEmpty)(_.withQueryParam("tag", tags.map(_.id).mkString(",")))
-        .addOpt(keyword.filter(_.nonEmpty))((u, k) => u.withQueryParam("keyword", k))
+      val withDifficulty = addOpt(baseQuery, difficulties)((u, d) => u.withQueryParam("difficulty", d.value.toString))
+      val withType       = addOpt(withDifficulty, luoguType)((u, t) => u.withQueryParam("type", t.value))
+      val withTags       = addIf(withType, tags.nonEmpty)(_.withQueryParam("tag", tags.map(_.id).mkString(",")))
+      val query          = addOpt(withTags, keyword.filter(_.nonEmpty))((u, k) => u.withQueryParam("keyword", k))
 
       client
         .expect[String](
@@ -271,7 +296,7 @@ object LuoGuApi extends LuoGuApi with Http4sClientDsl[IO] {
             case "" => IO.raiseError(new Exception("Failed to find JSON context in HTML"))
             case content =>
               parse(content).flatMap { json =>
-                val r = (
+                (
                   JsonPath.root.data.problems.count.int.getOption(json),
                   JsonPath.root.data.problems.result.json.getOption(json)
                 ).flatMapN { (count, problems) => Option((count, problems)) }
@@ -279,7 +304,6 @@ object LuoGuApi extends LuoGuApi with Http4sClientDsl[IO] {
                   .flatMap { case (count, problems) =>
                     problems.as[List[LuoGuChallengeItem]].map((count, _))
                   }
-                r
               }.liftTo[IO]
         }
     }
@@ -387,7 +411,6 @@ object LuoGuApi extends LuoGuApi with Http4sClientDsl[IO] {
       client
         .expect[String](uri"https://www.luogu.com.cn/record" / oldResponse.submissionId)
         .flatMap { html =>
-//          val regex = """(?s:.*decodeURIComponent\("(.*)"\).*)""".r
           Jsoup.parse(html).select("script#lentille-context[type=\"application/json\"]").html() match
             case "" => IO.raiseError(new Exception("Failed to parse submission result"))
             case encoded =>
@@ -397,9 +420,14 @@ object LuoGuApi extends LuoGuApi with Http4sClientDsl[IO] {
                   .map { status =>
                     val submissionResult = luoguSubmissionStatus(status) match
                       case r @ SubmissionResult.Failure =>
-                        val statuses =
-                          JsonPath.root.currentData.record.detail.judgeResult.subtasks.each.testCases.each.status.int
+                        val testCaseStatuses =
+                          JsonPath.root.data.record.detail.judgeResult.subtasks.each.testCases.each.status.int
                             .getAll(json)
+                        val statuses =
+                          if testCaseStatuses.nonEmpty then testCaseStatuses
+                          else
+                            JsonPath.root.data.record.detail.judgeResult.subtasks.each.status.int
+                              .getAll(json)
                         statuses
                           .map(luoguSubmissionStatus)
                           .find(it =>
@@ -409,7 +437,7 @@ object LuoGuApi extends LuoGuApi with Http4sClientDsl[IO] {
                       case r => r
                     val msg = submissionResult match
                       case SubmissionResult.CompilationError =>
-                        JsonPath.root.currentData.record.detail.compileResult.message.string
+                        JsonPath.root.data.record.detail.compileResult.message.string
                           .getOption(json)
                           .getOrElse("")
                       case _ => ""
@@ -420,7 +448,7 @@ object LuoGuApi extends LuoGuApi with Http4sClientDsl[IO] {
         }
         .recoverWith {
           case e: UnexpectedStatus if e.status.code == 503 =>
-            Temporal[IO].sleep(2.second) >> getSubmitAnswerResult(oldResponse)
+            Temporal[IO].sleep(pollInterval) >> getSubmitAnswerResult(oldResponse)
         }
     }
   }
@@ -435,9 +463,12 @@ object LuoGuApi extends LuoGuApi with Http4sClientDsl[IO] {
       .eval(postAnswer(pid, langId, code, None, captchaNeeded))
       .flatMap { submissionId =>
         Stream
-          .repeatEval(Temporal[IO].sleep(2.second))
+          .repeatEval(Temporal[IO].sleep(pollInterval))
           .evalScan(LuoGuSubmissionResponse(submissionId, SubmissionResult.Processing, "")) { (lastResponse, _) =>
-            getSubmitAnswerResult(lastResponse).retryLimitsWithBackoff(5, 2.seconds)
+            retryingOnErrors(getSubmitAnswerResult(lastResponse))(
+              RetryPolicies.limitRetries[IO](5).join(RetryPolicies.exponentialBackoff[IO](pollInterval)),
+              retryOnAllErrors(noop)
+            )
           }
           .flatMap { response =>
             response.result match
@@ -457,5 +488,49 @@ object LuoGuApi extends LuoGuApi with Http4sClientDsl[IO] {
     case 7  => SubmissionResult.RuntimeError
     case 12 => SubmissionResult.Success
     case _  => SubmissionResult.Failure
+}
 
+object LuoGuApi extends LuoGuApi {
+  val DefaultPollInterval: FiniteDuration = 2.seconds
+
+  private lazy val defaultInstance: LuoGuApi = apply(HttpClientManager)
+
+  def apply(httpClientManager: HttpClientManager): LuoGuApi =
+    apply(httpClientManager, DefaultPollInterval)
+
+  def apply(httpClientManager: HttpClientManager, pollInterval: FiniteDuration): LuoGuApi =
+    new HttpLuoGuApi(httpClientManager, pollInterval)
+
+  def apply(client: Client[IO], cookieStore: CookieStore): LuoGuApi =
+    apply(client, cookieStore, DefaultPollInterval)
+
+  def apply(client: Client[IO], cookieStore: CookieStore, pollInterval: FiniteDuration): LuoGuApi =
+    apply(HttpClientManager.fromClient(client, cookieStore), pollInterval)
+
+  override def checkLogin(): IO[Boolean] =
+    defaultInstance.checkLogin()
+
+  override def getUserInfo: IO[LuoGuUserInfo] =
+    defaultInstance.getUserInfo
+
+  override def searchChallenges(
+    difficulties: Option[LuoGuDifficulty],
+    luoguType: Option[LuoGuQuestionBank],
+    tags: List[LuoGuTag],
+    keyword: Option[String],
+    orderBy: Option[(LuoGuSearchOrderBy, OrderDirection)],
+    page: Int
+  ): IO[(Int, List[LuoGuChallengeItem])] =
+    defaultInstance.searchChallenges(difficulties, luoguType, tags, keyword, orderBy, page)
+
+  override def getChallengeData(pid: String): IO[LuoGuChallengeData] =
+    defaultInstance.getChallengeData(pid)
+
+  override def submitAnswer(
+    pid: String,
+    langId: String,
+    code: String,
+    captchaNeeded: AnswerCaptcha => IO[String]
+  ): Stream[IO, LuoGuSubmissionResponse] =
+    defaultInstance.submitAnswer(pid, langId, code, captchaNeeded)
 }

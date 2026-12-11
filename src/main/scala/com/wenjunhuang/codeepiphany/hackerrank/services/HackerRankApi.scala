@@ -3,17 +3,15 @@ package com.wenjunhuang.codeepiphany.hackerrank.services
 import cats.effect.{ IO, Temporal }
 import cats.syntax.all.*
 import com.wenjunhuang.codeepiphany.hackerrank.models.*
-import com.wenjunhuang.codeepiphany.hackerrank.models.HackerRankContest.{ Master, ProjectEuler }
 import com.wenjunhuang.codeepiphany.model.*
 import com.wenjunhuang.codeepiphany.model.CodeDojo.HackerRank
-import com.wenjunhuang.codeepiphany.services.http.HttpClientManager
+import com.wenjunhuang.codeepiphany.services.http.{ CookieStore, HttpClientManager }
 import com.wenjunhuang.codeepiphany.settings.ChallengeSettings
 import fs2.Stream
 import io.circe.*
 import io.circe.optics.JsonPath
 import io.circe.parser.parse
 import io.circe.syntax.*
-import org.http4s.circe.*
 import org.http4s.circe.CirceEntityEncoder.*
 import org.http4s.client.Client
 import org.http4s.client.dsl.Http4sClientDsl
@@ -63,9 +61,18 @@ trait HackerRankApi {
   ): Stream[IO, HackerRankRunCodeResponse]
 }
 
-object HackerRankApi extends HackerRankApi with Http4sClientDsl[IO] {
+private final class HttpHackerRankApi(
+  httpClientManager: HttpClientManager,
+  runPollInterval: FiniteDuration,
+  submitPollInterval: FiniteDuration
+) extends HackerRankApi
+    with Http4sClientDsl[IO] {
+  require(runPollInterval >= Duration.Zero, s"runPollInterval must be non-negative, got $runPollInterval")
+  require(submitPollInterval >= Duration.Zero, s"submitPollInterval must be non-negative, got $submitPollInterval")
 
-  override def checkLogin(): IO[Boolean] = HttpClientManager.getClient.use { client =>
+  private def useClient[A](fun: Client[IO] => IO[A]): IO[A] = httpClientManager.getClient.use(fun)
+
+  override def checkLogin(): IO[Boolean] = useClient { client =>
     client
       .run(Request[IO](Method.GET, uri"https://www.hackerrank.com/community/v1/promotion_slots/banner-dashboard"))
       .use { response =>
@@ -86,17 +93,17 @@ object HackerRankApi extends HackerRankApi with Http4sClientDsl[IO] {
   }
 
   override def getChallengeDetail(problemSlug: String, contest: HackerRankContest): IO[HackerRankChallengeDetail] =
-    HttpClientManager.getClient.use { client =>
+    useClient { client =>
       client
         .expect[String](Request[IO](Method.GET, makeGetChallengeContentRequestUrl(problemSlug, contest)))
-        .map { content =>
+        .flatMap { content =>
           Option(Jsoup.parse(content).selectFirst("script[id=initialData]")) match
             case None =>
-              throw ApiError.InvalidContent(HackerRank, "can not find script[id=initialData] element in html")
+              IO.raiseError(ApiError.InvalidContent(HackerRank, "can not find script[id=initialData] element in html"))
             case Some(element) =>
               parse(Uri.decode(element.html())) match {
                 case Left(e) =>
-                  throw ApiError.InvalidContent(HackerRank, e.getMessage)
+                  IO.raiseError(ApiError.InvalidContent(HackerRank, e.getMessage))
                 case Right(json) =>
                   JsonPath.root.community.challenges.challenge
                     .selectDynamic(s"${contest.slug}/$problemSlug")
@@ -104,12 +111,12 @@ object HackerRankApi extends HackerRankApi with Http4sClientDsl[IO] {
                     .json
                     .getOption(json)
                     .toRight(ApiError.InvalidContent(HackerRank, "invalid challenge content json"))
-                    .flatMap { json =>
-                      json.as[HackerRankChallengeDetail].leftMap { e =>
+                    .flatMap { detailJson =>
+                      detailJson.as[HackerRankChallengeDetail].leftMap { e =>
                         ApiError.InvalidContent(HackerRank, e.getMessage)
                       }
                     }
-                    .fold(throw _, identity)
+                    .liftTo[IO]
               }
         }
     }
@@ -118,7 +125,7 @@ object HackerRankApi extends HackerRankApi with Http4sClientDsl[IO] {
     problemSlug: String,
     contest: HackerRankContest // hackerrank contest such as 'projecteuler'
   ): IO[HackerRankChallengeContent] =
-    HttpClientManager.getClient.use { client =>
+    useClient { client =>
       client
         .expect[String](Request[IO](Method.GET, makeGetChallengeContentRequestUrl(problemSlug, contest)))
         .flatMap { content =>
@@ -135,11 +142,11 @@ object HackerRankApi extends HackerRankApi with Http4sClientDsl[IO] {
                     .json
                     .getOption(json)
                     .toRight(ApiError.InvalidContent(HackerRank, "invalid challenge content json"))
-                    .flatMap { json =>
-                      json
+                    .flatMap { detailJson =>
+                      detailJson
                         .as[HackerRankChallengeContent]
-                        .map { content =>
-                          val document = Jsoup.parse(content.detail.bodyHtml.getOrElse(""))
+                        .map { challengeContent =>
+                          val document = Jsoup.parse(challengeContent.detail.bodyHtml.getOrElse(""))
                           val testCases = document
                             .select(".challenge_sample_input pre")
                             .asScala
@@ -149,7 +156,7 @@ object HackerRankApi extends HackerRankApi with Http4sClientDsl[IO] {
                             }
                             .toList
 
-                          content.copy(testCases = if (testCases.isEmpty) {
+                          challengeContent.copy(testCases = if testCases.isEmpty then {
                             document
                               .select(".challenge-body-html pre")
                               .asScala
@@ -168,10 +175,11 @@ object HackerRankApi extends HackerRankApi with Http4sClientDsl[IO] {
         }
     }
 
-  private def makeSearchChallengesUri(contest: HackerRankContest, domainSlug: String): Uri =
+  private def makeSearchChallengesUri(contest: HackerRankContest, domainSlug: String): Uri = {
     val base = uri"https://www.hackerrank.com/rest/contests" / contest.slug
     if contest == HackerRankContest.ProjectEuler then base / "challenges"
     else base / "tracks" / domainSlug / "challenges"
+  }
 
   override def searchChallenges(
     offset: Int,
@@ -183,7 +191,7 @@ object HackerRankApi extends HackerRankApi with Http4sClientDsl[IO] {
     difficulties: List[ChallengeDifficulty],
     subdomains: List[HackerRankChallengeSubdomain]
   ): IO[(Int, List[HackerRankChallengeDetail])] =
-    HttpClientManager.getClient.use { client =>
+    useClient { client =>
       val request = Method.GET(
         makeSearchChallengesUri(contest, domainSlug)
           .withQueryParam("offset", offset)
@@ -222,7 +230,7 @@ object HackerRankApi extends HackerRankApi with Http4sClientDsl[IO] {
   override def searchChallengesWithKeyword(
     contest: HackerRankContest,
     keyword: String
-  ): IO[List[(HackerRankContest, HackerRankChallengeSearchByKeyWord)]] = HttpClientManager.getClient.use { client =>
+  ): IO[List[(HackerRankContest, HackerRankChallengeSearchByKeyWord)]] = useClient { client =>
     client
       .expect[String](
         Method.GET(uri =
@@ -248,7 +256,7 @@ object HackerRankApi extends HackerRankApi with Http4sClientDsl[IO] {
   }
 
   override def getInitialData: IO[(HackerRankUserInfo, List[HackerRankChallengeDomain])] =
-    HttpClientManager.getClient.use { client =>
+    useClient { client =>
       val request = Method.GET(uri = uri"https://www.hackerrank.com/dashboard")
       client
         .expect[String](request)
@@ -305,9 +313,9 @@ object HackerRankApi extends HackerRankApi with Http4sClientDsl[IO] {
     language: Language,
     langVer: LanguageVersion,
     code: String
-  ): Stream[IO, HackerRankRunCodeResponse] = {
+  ): Stream[IO, HackerRankRunCodeResponse] =
     Stream
-      .eval(HttpClientManager.getClient.use { client =>
+      .eval(useClient { client =>
         getChallengeCSRFToken(client, contest, challengeSlug).flatMap { csrfToken =>
           val request = Method
             .POST(
@@ -340,7 +348,7 @@ object HackerRankApi extends HackerRankApi with Http4sClientDsl[IO] {
         // keep running getRunCodeResult until RunCodeResponse.status is 1 (still pass to next step) and pass RunCodeResponse to the next step
         Stream
           .repeatEval(
-            Temporal[IO].sleep(1.second) *>
+            Temporal[IO].sleep(runPollInterval) *>
               getRunCodeResult(contest, challengeSlug, runId)
           )
           .flatMap { result =>
@@ -350,17 +358,12 @@ object HackerRankApi extends HackerRankApi with Http4sClientDsl[IO] {
           .unNoneTerminate
       }
 
-  }
-
   private def getChallengeCSRFToken(
     client: Client[IO],
     contest: HackerRankContest,
     challengeSlug: String
   ): IO[String] = {
-    val request = Method.GET(contest match
-      case Master => uri"https://www.hackerrank.com/challenges" / challengeSlug / "problem"
-      case ProjectEuler =>
-        uri"https://www.hackerrank.com/contests/projecteuler/challenges" / challengeSlug / "problem")
+    val request = Method.GET(makeGetChallengeContentRequestUrl(challengeSlug, contest))
     client.expect[String](request).flatMap { response =>
       val doc = Jsoup.parse(response)
       Option(doc.selectFirst("meta[id=csrf-token]"))
@@ -375,7 +378,7 @@ object HackerRankApi extends HackerRankApi with Http4sClientDsl[IO] {
     challengeSlug: String,
     runId: Int
   ): IO[HackerRankRunCodeResponse] =
-    HttpClientManager.getClient.use { client =>
+    useClient { client =>
       val request = Method.GET(
         uri"https://www.hackerrank.com/rest/contests" / contest.slug / "challenges" / challengeSlug / "compile_tests" / runId.toString
       )
@@ -397,7 +400,7 @@ object HackerRankApi extends HackerRankApi with Http4sClientDsl[IO] {
     challengeSlug: String,
     submissionId: Long
   ): IO[HackerRankSubmissionResponse] =
-    HttpClientManager.getClient.use { client =>
+    useClient { client =>
       val request = Method.GET(
         uri"https://www.hackerrank.com/rest/contests" / contest.slug / "challenges" / challengeSlug / "submissions" / submissionId.toString
       )
@@ -423,7 +426,7 @@ object HackerRankApi extends HackerRankApi with Http4sClientDsl[IO] {
     langVer: LanguageVersion,
     code: String
   ): Stream[IO, HackerRankSubmissionResponse] = Stream
-    .eval(HttpClientManager.getClient.use { client =>
+    .eval(useClient { client =>
       getChallengeCSRFToken(client, contest, challengeSlug).flatMap { csrfToken =>
         val request = Method
           .POST(
@@ -456,7 +459,7 @@ object HackerRankApi extends HackerRankApi with Http4sClientDsl[IO] {
       // keep running getSubmitCodeResult until SubmissionResponse.status is not "Processing"  and pass it to the next step
       Stream
         .repeatEval(
-          Temporal[IO].sleep(3.second) *>
+          Temporal[IO].sleep(submitPollInterval) *>
             getSubmitCodeResult(contest, challengeSlug, submissionId)
         )
         .flatMap { result =>
@@ -465,4 +468,86 @@ object HackerRankApi extends HackerRankApi with Http4sClientDsl[IO] {
         }
         .unNoneTerminate
     }
+}
+
+object HackerRankApi extends HackerRankApi {
+  val DefaultRunPollInterval: FiniteDuration    = 1.second
+  val DefaultSubmitPollInterval: FiniteDuration = 3.seconds
+
+  private lazy val defaultInstance: HackerRankApi = apply(HttpClientManager)
+
+  def apply(httpClientManager: HttpClientManager): HackerRankApi =
+    apply(httpClientManager, DefaultRunPollInterval, DefaultSubmitPollInterval)
+
+  def apply(httpClientManager: HttpClientManager, pollInterval: FiniteDuration): HackerRankApi =
+    apply(httpClientManager, pollInterval, pollInterval)
+
+  def apply(
+    httpClientManager: HttpClientManager,
+    runPollInterval: FiniteDuration,
+    submitPollInterval: FiniteDuration
+  ): HackerRankApi =
+    new HttpHackerRankApi(httpClientManager, runPollInterval, submitPollInterval)
+
+  def apply(client: Client[IO], cookieStore: CookieStore): HackerRankApi =
+    apply(client, cookieStore, DefaultRunPollInterval, DefaultSubmitPollInterval)
+
+  def apply(client: Client[IO], cookieStore: CookieStore, pollInterval: FiniteDuration): HackerRankApi =
+    apply(client, cookieStore, pollInterval, pollInterval)
+
+  def apply(
+    client: Client[IO],
+    cookieStore: CookieStore,
+    runPollInterval: FiniteDuration,
+    submitPollInterval: FiniteDuration
+  ): HackerRankApi =
+    apply(HttpClientManager.fromClient(client, cookieStore), runPollInterval, submitPollInterval)
+
+  override def getInitialData: IO[(HackerRankUserInfo, List[HackerRankChallengeDomain])] =
+    defaultInstance.getInitialData
+
+  override def getChallengeContent(challengeSlug: String, contest: HackerRankContest): IO[HackerRankChallengeContent] =
+    defaultInstance.getChallengeContent(challengeSlug, contest)
+
+  override def getChallengeDetail(challengeSlug: String, contest: HackerRankContest): IO[HackerRankChallengeDetail] =
+    defaultInstance.getChallengeDetail(challengeSlug, contest)
+
+  override def searchChallenges(
+    offset: Int,
+    limit: Int,
+    contest: HackerRankContest,
+    domainSlug: String,
+    status: List[ChallengeStatus],
+    skills: List[HackerRankChallengeSkill],
+    difficulties: List[ChallengeDifficulty],
+    subdomains: List[HackerRankChallengeSubdomain]
+  ): IO[(Int, List[HackerRankChallengeDetail])] =
+    defaultInstance.searchChallenges(offset, limit, contest, domainSlug, status, skills, difficulties, subdomains)
+
+  override def searchChallengesWithKeyword(
+    contest: HackerRankContest,
+    keyword: String
+  ): IO[List[(HackerRankContest, HackerRankChallengeSearchByKeyWord)]] =
+    defaultInstance.searchChallengesWithKeyword(contest, keyword)
+
+  override def checkLogin(): IO[Boolean] =
+    defaultInstance.checkLogin()
+
+  override def submitAnswer(
+    challengeSlug: String,
+    contest: HackerRankContest,
+    language: Language,
+    langVer: LanguageVersion,
+    code: String
+  ): Stream[IO, HackerRankSubmissionResponse] =
+    defaultInstance.submitAnswer(challengeSlug, contest, language, langVer, code)
+
+  override def runAnswer(
+    challengeSlug: String,
+    contest: HackerRankContest,
+    language: Language,
+    langVer: LanguageVersion,
+    code: String
+  ): Stream[IO, HackerRankRunCodeResponse] =
+    defaultInstance.runAnswer(challengeSlug, contest, language, langVer, code)
 }

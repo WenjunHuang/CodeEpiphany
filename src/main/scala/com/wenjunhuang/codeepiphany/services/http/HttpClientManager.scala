@@ -1,144 +1,109 @@
 package com.wenjunhuang.codeepiphany.services.http
 
-import cats.effect.{IO, Ref, Resource}
-import java.net
+import cats.effect.{ IO, Resource }
 import java.net.HttpCookie
-import java.security.cert.X509Certificate
-import javax.net.ssl.{SSLContext, TrustManager, X509TrustManager}
-import okhttp3.*
+import okhttp3.OkHttpClient
+import org.http4s.HttpApp
 import org.http4s.client.Client
 import org.typelevel.ci.CIString
 import scala.annotation.static
-import scala.concurrent.duration.*
-import scala.jdk.CollectionConverters.*
-import scala.util.boundary
-
-import com.intellij.openapi.util.io.FileUtil
 
 import com.wenjunhuang.codeepiphany.model.CodeDojo
-import com.wenjunhuang.codeepiphany.utils.CompatibleUtils
-import com.wenjunhuang.codeepiphany.utils.syntax.*
 
 type CookieJar = Map[CodeDojo, Map[CIString, HttpCookie]]
 
-trait HttpClientManager {
+trait HttpClientManager extends CookieStore {
   def getClient: Resource[IO, Client[IO]]
+}
 
-  def updateCookiesForHost(host: CIString, cookies: List[HttpCookie]): IO[Unit]
+private[http] final class MiddlewareHttpClientManager(
+  clientResource: Resource[IO, Client[IO]],
+  directCookieStore: CookieStore,
+  middlewareCookieStore: CookieStore,
+  maxRedirects: Int = CookieRedirectMiddleware.DefaultMaxRedirects
+) extends HttpClientManager {
+  require(maxRedirects >= 0, s"maxRedirects must be non-negative, got $maxRedirects")
 
-  def getCookiesForHost(host: CIString): IO[List[HttpCookie]]
+  private val wrappedClientResource: Resource[IO, Client[IO]] =
+    clientResource.map(CookieRedirectMiddleware(middlewareCookieStore, maxRedirects))
 
-  def findCookieForHost(host: CIString, cookieName: CIString): IO[Option[HttpCookie]]
+  override def getClient: Resource[IO, Client[IO]] =
+    wrappedClientResource
 
-  def clearCookiesForHost(host: CIString): IO[Unit]
+  override def updateCookiesForHost(host: CIString, cookies: List[HttpCookie]): IO[Unit] =
+    directCookieStore.updateCookiesForHost(host, cookies)
+
+  override def getCookiesForHost(host: CIString): IO[List[HttpCookie]] =
+    directCookieStore.getCookiesForHost(host)
+
+  override def findCookieForHost(host: CIString, cookieName: CIString): IO[Option[HttpCookie]] =
+    directCookieStore.findCookieForHost(host, cookieName)
+
+  override def clearCookiesForHost(host: CIString): IO[Unit] =
+    directCookieStore.clearCookiesForHost(host)
 }
 
 object HttpClientManager extends HttpClientManager {
+  private lazy val defaultManager: IntelliJHttpClientFactory.ProductionHttpClientManager =
+    IntelliJHttpClientFactory.create()
 
-  private val cookieManager: Ref[IO, CookieJar] =
-    Ref.unsafe[IO, CookieJar](Map.empty[CodeDojo, Map[CIString, HttpCookie]])
-
-  override def clearCookiesForHost(host: CIString): IO[Unit] = cookieManager.update { cookies =>
-    CodeDojo.fromCIHostname(host).fold(cookies)(cookies.removed)
-  }
-
-  override def getClient: Resource[IO, Client[IO]] = OkHttpBuilder.fromUnmanaged(defaultHttpClient).resource
-
-  override def findCookieForHost(host: CIString, cookieName: CIString): IO[Option[HttpCookie]] =
-    getCookiesForHost(host).map(_.find(cookie => CIString(cookie.getName) == cookieName))
-
-  override def getCookiesForHost(host: CIString): IO[List[HttpCookie]] =
-    for {
-      cookies <- cookieManager.get
-    } yield CodeDojo
-      .fromCIHostname(host)
-      .fold(List.empty[HttpCookie])(cookies.getOrElse(_, Map.empty).values.toList)
+  override def getClient: Resource[IO, Client[IO]] =
+    defaultManager.getClient
 
   override def updateCookiesForHost(host: CIString, cookies: List[HttpCookie]): IO[Unit] =
-    IO
-      .delay(cookies.map(cookie => CIString(cookie.getName) -> cookie).toMap)
-      .flatMap { cookiesByDomain =>
-        cookieManager.update { cookies =>
-          CodeDojo
-            .fromCIHostname(host)
-            .fold(cookies) { codeDojo =>
-              cookies.updatedWith(codeDojo) {
-                case None => Some(cookiesByDomain)
-                case Some(exists) =>
-                  Some(exists ++ cookiesByDomain)
-              }
-            }
-        }
-      }
+    defaultManager.updateCookiesForHost(host, cookies)
 
-  private val trustAllManager = new X509TrustManager {
-    override def checkClientTrusted(x509Certificates: Array[X509Certificate], s: String): Unit = {}
+  override def getCookiesForHost(host: CIString): IO[List[HttpCookie]] =
+    defaultManager.getCookiesForHost(host)
 
-    override def checkServerTrusted(x509Certificates: Array[X509Certificate], s: String): Unit = {}
+  override def findCookieForHost(host: CIString, cookieName: CIString): IO[Option[HttpCookie]] =
+    defaultManager.findCookieForHost(host, cookieName)
 
-    override def getAcceptedIssuers: Array[X509Certificate] = Array.empty
-  }
-
-  private def makeDefaultHttpClient(
-    connectionTimeout: FiniteDuration,
-    writeTimeout: FiniteDuration,
-    readTimeout: FiniteDuration
-  ): OkHttpClient = {
-    java.util.logging.Logger.getLogger(classOf[OkHttpClient].getName).setLevel(java.util.logging.Level.FINE)
-    val sslContext = SSLContext.getInstance("SSL")
-    sslContext.init(null, Array[TrustManager](trustAllManager), new java.security.SecureRandom())
-    val sslSocketFactory = sslContext.getSocketFactory
-    // get optional proxy credentials
-    // reference: https://square.github.io/okhttp/3.x/okhttp/okhttp3/Authenticator.html
-
-    OkHttpClient
-      .Builder()
-      .dispatcher(Dispatcher(intellijComputeContext))
-      .followRedirects(false)
-      .followSslRedirects(false)
-      .cache(Cache(FileUtil.createTempDirectory("ce", "okhttp", true), 10L * 1024L * 1024L))
-      .connectTimeout(connectionTimeout.toMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
-      .writeTimeout(writeTimeout.toMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
-      .readTimeout(readTimeout.toMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
-      .sslSocketFactory(sslSocketFactory, trustAllManager)
-      .hostnameVerifier((_, _) => true)
-      .proxySelector(CompatibleUtils.getIdeaProxySelector)
-      .proxyAuthenticator((route: Route, response: Response) => {
-        CompatibleUtils.getIdeaProxyPasswordAuthentication(response.request().url().url()) match
-          case null => null
-          case authentication =>
-            boundary:
-              for challenge <- response.challenges().asScala do
-                if challenge.scheme().equalsIgnoreCase("OkHttp-Preemptive") then
-                  boundary.break(
-                    response
-                      .request()
-                      .newBuilder()
-                      .header(
-                        "Proxy-Authorization",
-                        Credentials.basic(authentication.getUserName, String(authentication.getPassword))
-                      )
-                      .build()
-                  )
-              null
-      })
-      .addInterceptor((chain: Interceptor.Chain) => {
-        chain.proceed(
-          chain
-            .request()
-            .newBuilder()
-            .header(
-              "User-Agent",
-              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
-            )
-            .build()
-        )
-      })
-      .build()
-  }
-
-  private lazy val defaultHttpClient = makeDefaultHttpClient(10.seconds, 10.seconds, 10.seconds)
+  override def clearCookiesForHost(host: CIString): IO[Unit] =
+    defaultManager.clearCookiesForHost(host)
 
   @static
-  def getHttpClient: OkHttpClient = defaultHttpClient
+  def getHttpClient: OkHttpClient =
+    defaultManager.okHttpClient
+
+  /** Creates an [[HttpClientManager]] wrapping any http4s [[Client]] resource and [[CookieStore]]
+    * with [[CookieRedirectMiddleware]].
+    */
+  def make(
+    clientResource: Resource[IO, Client[IO]],
+    cookieStore: CookieStore,
+    maxRedirects: Int = CookieRedirectMiddleware.DefaultMaxRedirects
+  ): HttpClientManager =
+    new MiddlewareHttpClientManager(
+      clientResource = clientResource,
+      directCookieStore = cookieStore,
+      middlewareCookieStore = cookieStore,
+      maxRedirects = maxRedirects
+    )
+
+  /** Creates an [[HttpClientManager]] backed by a pure http4s [[Client]] and [[CookieStore]]. */
+  def fromClient(
+    client: Client[IO],
+    cookieStore: CookieStore,
+    maxRedirects: Int = CookieRedirectMiddleware.DefaultMaxRedirects
+  ): HttpClientManager =
+    make(Resource.pure(client), cookieStore, maxRedirects)
+
+  /** Creates an [[HttpClientManager]] backed by an in-process http4s [[HttpApp]] and [[CookieStore]]. */
+  def fromHttpApp(
+    httpApp: HttpApp[IO],
+    cookieStore: CookieStore,
+    maxRedirects: Int = CookieRedirectMiddleware.DefaultMaxRedirects
+  ): HttpClientManager =
+    fromClient(Client.fromHttpApp(httpApp), cookieStore, maxRedirects)
+
+  /** Creates an [[HttpClientManager]] backed by an in-process http4s [[HttpApp]] and a fresh
+    * in-memory [[CookieStore]].
+    */
+  def inMemory(
+    httpApp: HttpApp[IO],
+    initialCookies: Map[CIString, List[HttpCookie]] = Map.empty,
+    maxRedirects: Int = CookieRedirectMiddleware.DefaultMaxRedirects
+  ): IO[HttpClientManager] =
+    CookieStore.inMemory(initialCookies).map(fromHttpApp(httpApp, _, maxRedirects))
 }

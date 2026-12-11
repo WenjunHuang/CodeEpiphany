@@ -25,7 +25,6 @@ import com.intellij.ui.EditorTextField;
 import com.intellij.uiDesigner.core.GridConstraints;
 import com.intellij.uiDesigner.core.GridLayoutManager;
 import com.intellij.uiDesigner.core.Spacer;
-import com.intellij.util.LineSeparator;
 import com.intellij.util.ui.HTMLEditorKitBuilder;
 import com.intellij.util.ui.JBUI;
 import com.intellij.xml.util.XmlStringUtil;
@@ -34,10 +33,11 @@ import com.wenjunhuang.codeepiphany.model.CodeDojo;
 import com.wenjunhuang.codeepiphany.model.Language;
 import com.wenjunhuang.codeepiphany.model.LanguageVersion;
 import com.wenjunhuang.codeepiphany.model.template.ChallengeFileTemplateHighlighter;
+import com.wenjunhuang.codeepiphany.services.template.ChallengeTemplateRenderer;
+import com.wenjunhuang.codeepiphany.services.template.RenderedFilePath;
 import com.wenjunhuang.codeepiphany.settings.SettingsUi;
 import com.wenjunhuang.codeepiphany.utils.IdeUtils;
 import com.wenjunhuang.codeepiphany.utils.JavaUtils;
-import com.wenjunhuang.codeepiphany.utils.template.VelocityUtils;
 import org.apache.commons.io.IOUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -50,12 +50,12 @@ import javax.swing.border.TitledBorder;
 import java.awt.*;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.ResourceBundle;
 import java.util.function.BiFunction;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 public class LanguageSettingsPanel extends SettingsUi<BaseCodeDojoSettings.LanguageSettingsState> {
@@ -76,15 +76,24 @@ public class LanguageSettingsPanel extends SettingsUi<BaseCodeDojoSettings.Langu
     private LanguageVersion myLanguageVersion;
     private final BiFunction<Language, LanguageVersion, Object> myDemoTemplateSupplier;
     private final CodeDojo myCodeDojo;
+    private final ChallengeTemplateRenderer myTemplateRenderer;
     private final Logger myLogger = Logger.getInstance(LanguageSettingsPanel.class);
 
     public LanguageSettingsPanel(Project project,
                                  CodeDojo codeDojo,
                                  BiFunction<Language, LanguageVersion, Object> demoTemplateSupplier) {
+        this(project, codeDojo, demoTemplateSupplier, ChallengeTemplateRenderer.defaultRenderer());
+    }
+
+    public LanguageSettingsPanel(Project project,
+                                 CodeDojo codeDojo,
+                                 BiFunction<Language, LanguageVersion, Object> demoTemplateSupplier,
+                                 ChallengeTemplateRenderer templateRenderer) {
         super(project);
 
         myDemoTemplateSupplier = demoTemplateSupplier;
         myCodeDojo = codeDojo;
+        myTemplateRenderer = templateRenderer;
 
         $$$setupUI$$$();
 
@@ -98,7 +107,7 @@ public class LanguageSettingsPanel extends SettingsUi<BaseCodeDojoSettings.Langu
                 .withOutlineProvider(ComponentValidator.CWBB_PROVIDER)
                 .withValidator(() -> {
                     String text = mySourceFolder.getText();
-                    if (StringUtil.isEmpty(text)) {
+                    if (StringUtil.isEmptyOrSpaces(text)) {
                         return new ValidationInfo(PluginBundle.message("ui.settings.sourceFolder.error.empty"), mySourceFolder);
                     }
                     return null;
@@ -106,16 +115,39 @@ public class LanguageSettingsPanel extends SettingsUi<BaseCodeDojoSettings.Langu
         new ComponentValidator(this)
                 .withValidator(() -> {
                     String text = myFileNameEditor.getText();
-                    if (StringUtil.isEmpty(text)) {
+                    if (StringUtil.isEmptyOrSpaces(text)) {
                         return new ValidationInfo(PluginBundle.message("ui.settings.fileName.error.empty"), myFileNameEditor);
+                    }
+                    if (myLanguage != null && myLanguageVersion != null) {
+                        var result = myTemplateRenderer.renderFilePath(
+                                text,
+                                myLanguage,
+                                myDemoTemplateSupplier.apply(myLanguage, myLanguageVersion)
+                        );
+                        if (result.isLeft()) {
+                            var left = (Left<Exception, RenderedFilePath>) result;
+                            return new ValidationInfo(left.value().getMessage(), myFileNameEditor);
+                        }
                     }
                     return null;
                 }).installOn(myFileNameEditor);
         new ComponentValidator(this)
                 .withValidator(() -> {
                     var text = myCodeTemplateEditor.getText();
-                    if (StringUtil.isEmpty(text))
+                    if (StringUtil.isEmptyOrSpaces(text)) {
                         return new ValidationInfo(PluginBundle.message("ui.settings.codeTemplate.error.empty"), myCodeTemplateEditor);
+                    }
+                    if (myLanguage != null && myLanguageVersion != null) {
+                        var result = myTemplateRenderer.renderCode(
+                                text,
+                                myLanguage,
+                                myDemoTemplateSupplier.apply(myLanguage, myLanguageVersion)
+                        );
+                        if (result.isLeft()) {
+                            var left = (Left<Exception, String>) result;
+                            return new ValidationInfo(left.value().getMessage(), myCodeTemplateEditor);
+                        }
+                    }
                     return null;
                 }).installOn(myCodeTemplateEditor);
 
@@ -226,25 +258,19 @@ public class LanguageSettingsPanel extends SettingsUi<BaseCodeDojoSettings.Langu
                 ) {
                     @Override
                     public void actionPerformed(@NotNull AnActionEvent e) {
-                        var versionedPath = buildCodeTemplatePath(true);
-                        var fallbackPath = buildCodeTemplatePath(false);
-                        var defaultPath = "/templates/code.ft";
-                        try (var versionedStream = getClass().getResourceAsStream(versionedPath);
-                             var fallbackStream = getClass().getResourceAsStream(fallbackPath);
-                             var defaultStream = getClass().getResourceAsStream(defaultPath)) {
-
-                            // 优先尝试带版本号的模板
-                            var resourceStream = Optional.ofNullable(versionedStream)
-                                    .or(() -> Optional.ofNullable(fallbackStream))
-                                    .or(() -> Optional.ofNullable(defaultStream))
-                                    .orElseThrow(() -> new IllegalStateException("Template not found"));
-
-                            var template =
-                                    StringUtil.join(IOUtils.readLines(resourceStream, StandardCharsets.UTF_8), LineSeparator.LF.getSeparatorString());
-                            myCodeTemplateEditor.setText(template);
-
-                        } catch (Exception ex) {
-                            myLogger.warn("Failed to load default code template for " + myCodeDojo.value() + " " + myLanguage.value() + " " + myLanguageVersion.version(), ex);
+                        if (myLanguage == null || myLanguageVersion == null) {
+                            return;
+                        }
+                        var result = myTemplateRenderer.loadDefaultCodeTemplate(myCodeDojo, myLanguage, myLanguageVersion);
+                        if (result.isRight()) {
+                            var right = (Right<Exception, String>) result;
+                            myCodeTemplateEditor.setText(right.value());
+                        } else {
+                            var left = (Left<Exception, String>) result;
+                            myLogger.warn(
+                                    "Failed to load default code template for " + myCodeDojo.value() + " " + myLanguage.value() + " " + myLanguageVersion.version(),
+                                    left.value()
+                            );
                         }
                     }
 
@@ -261,27 +287,15 @@ public class LanguageSettingsPanel extends SettingsUi<BaseCodeDojoSettings.Langu
         return actionGroup;
     }
 
-    private String buildCodeTemplatePath(boolean includeVersion) {
-        String base = "/templates/" + myCodeDojo.value() + "/code/";
-        String filename = myLanguage.fileExt() +
-                (includeVersion ? myLanguageVersion.version() : "") +
-                ".ft";
-        return Paths.get(base, filename).toString().replace("\\", "/");
-    }
-
-    private String buildFileNameTemplatePath(boolean includeVersion) {
-        String base = "/templates/" + myCodeDojo.value() + "/filename/";
-        String filename = myLanguage.fileExt() +
-                (includeVersion ? myLanguageVersion.version() : "") +
-                ".ft";
-        return Paths.get(base, filename).toString().replace("\\", "/");
-    }
-
     private void updateCodeTemplatePreview() {
-
-        var result = VelocityUtils.generateContent(myCodeTemplateEditor.getText(),
+        if (myLanguage == null || myLanguageVersion == null) {
+            return;
+        }
+        var result = myTemplateRenderer.renderCode(
+                myCodeTemplateEditor.getText(),
                 myLanguage,
-                myDemoTemplateSupplier.apply(myLanguage, myLanguageVersion));
+                myDemoTemplateSupplier.apply(myLanguage, myLanguageVersion)
+        );
 
         ComponentValidator.getInstance(myCodeTemplateEditor).ifPresent(validator -> {
             if (result.isLeft()) {
@@ -297,18 +311,25 @@ public class LanguageSettingsPanel extends SettingsUi<BaseCodeDojoSettings.Langu
     }
 
     private void updateFileNamePreview() {
-        var result = VelocityUtils.generateContent(myFileNameEditor.getText(), myLanguage, myDemoTemplateSupplier.apply(myLanguage, myLanguageVersion));
+        if (myLanguage == null || myLanguageVersion == null) {
+            return;
+        }
+        var result = myTemplateRenderer.renderFilePath(
+                myFileNameEditor.getText(),
+                myLanguage,
+                myDemoTemplateSupplier.apply(myLanguage, myLanguageVersion)
+        );
         if (result.isLeft()) {
-            var left = (Left<Exception, String>) result;
+            var left = (Left<Exception, RenderedFilePath>) result;
 
-            ComponentValidator.getInstance(myFileNameEditor).ifPresent(validator -> validator.updateInfo(new ValidationInfo(left.value().getMessage(), myFileNameEditor)));
+            ComponentValidator.getInstance(myFileNameEditor).ifPresent(validator ->
+                    validator.updateInfo(new ValidationInfo(left.value().getMessage(), myFileNameEditor)));
 
             myFileNamePreview.setText(PluginBundle.message("ui.settings.fileName.error.invalid"));
         } else {
-            var right = (Right<Exception, String>) result;
+            var right = (Right<Exception, RenderedFilePath>) result;
             ComponentValidator.getInstance(myFileNameEditor).ifPresent(validator -> validator.updateInfo(null));
-            var content = right.value().trim();
-            myFileNamePreview.setText(content + "." + myLanguage.fileExt());
+            myFileNamePreview.setText(right.value().relativePath());
         }
     }
 
@@ -368,26 +389,26 @@ public class LanguageSettingsPanel extends SettingsUi<BaseCodeDojoSettings.Langu
                         AllIcons.Actions.Refresh) {
                     @Override
                     public void actionPerformed(@NotNull AnActionEvent e) {
-                        var versionedPath = buildFileNameTemplatePath(true);
-                        var fallbackPath = buildFileNameTemplatePath(false);
-                        var defaultPath = "/templates/filename.ft";
-                        try (var versionedStream = getClass().getResourceAsStream(versionedPath);
-                             var fallbackStream = getClass().getResourceAsStream(fallbackPath);
-                             var defaultStream = getClass().getResourceAsStream(defaultPath)) {
-
-                            // 优先尝试带版本号的模板
-                            var resourceStream = Optional.ofNullable(versionedStream)
-                                    .or(() -> Optional.ofNullable(fallbackStream))
-                                    .or(() -> Optional.ofNullable(defaultStream))
-                                    .orElseThrow(() -> new IllegalStateException("Template not found"));
-
-                            var template =
-                                    StringUtil.join(IOUtils.readLines(resourceStream, StandardCharsets.UTF_8), "");
-                            myFileNameEditor.setText(template);
-
-                        } catch (Exception ex) {
-                            myLogger.warn("Failed to load default filename template for " + myCodeDojo.value() + " " + myLanguage.value() + " " + myLanguageVersion.version(), ex);
+                        if (myLanguage == null || myLanguageVersion == null) {
+                            return;
                         }
+                        var result = myTemplateRenderer.loadDefaultFileNameTemplate(myCodeDojo, myLanguage, myLanguageVersion);
+                        if (result.isRight()) {
+                            var right = (Right<Exception, String>) result;
+                            myFileNameEditor.setText(right.value());
+                        } else {
+                            var left = (Left<Exception, String>) result;
+                            myLogger.warn(
+                                    "Failed to load default filename template for " + myCodeDojo.value() + " " + myLanguage.value() + " " + myLanguageVersion.version(),
+                                    left.value()
+                            );
+                        }
+                    }
+
+                    @NotNull
+                    @Override
+                    public ActionUpdateThread getActionUpdateThread() {
+                        return ActionUpdateThread.EDT;
                     }
                 };
 
@@ -422,7 +443,11 @@ public class LanguageSettingsPanel extends SettingsUi<BaseCodeDojoSettings.Langu
             state.languageVersion_$eq(Option.apply(myLanguageVersion));
             state.sourceFolder_$eq(Option.apply(mySourceFolder.getText()));
         } else {
-            throw new ConfigurationException("Invalid settings");
+            var message = validationInfos.stream()
+                    .map(info -> info.message)
+                    .filter(StringUtil::isNotEmpty)
+                    .collect(Collectors.joining("\n"));
+            throw new ConfigurationException(StringUtil.isEmpty(message) ? "Invalid settings" : message);
         }
     }
 

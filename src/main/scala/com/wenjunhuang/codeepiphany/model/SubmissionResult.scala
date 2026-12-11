@@ -57,16 +57,11 @@ object SubmissionResult {
       case Unknown             => PluginBundle.message("submissionResult.unknown")
     }
 
-  def fromCIString(ciString: CIString): Option[SubmissionResult] = {
-    if ciString == CIString(Success.value) then Some(Success)
-    else if ciString == CIString(Failure.value) then Some(Failure)
-    else if ciString == CIString(CompilationError.value) then Some(CompilationError)
-    else if ciString == CIString(Timeout.value) then Some(Timeout)
-    else if ciString == CIString(RuntimeError.value) then Some(RuntimeError)
-    else if ciString == CIString(Unknown.value) then Some(Unknown)
-    else if ciString == CIString(Processing.value) then Some(Processing)
-    else None
-  }
+  private val ALL_RESULTS: Map[CIString, SubmissionResult] =
+    SubmissionResult.values.map(r => CIString(r.value) -> r).toMap
+
+  def fromCIString(ciString: CIString): Option[SubmissionResult] =
+    ALL_RESULTS.get(ciString)
 }
 
 object SubmissionStatusColors {

@@ -31,7 +31,6 @@ import com.wenjunhuang.codeepiphany.model.{CodeDojo, Language, LanguageVersion}
 import com.wenjunhuang.codeepiphany.model.Actions.CODEFORCES_TITLE_TOOLBAR_GROUP
 import com.wenjunhuang.codeepiphany.model.CodeDojo.CodeForces
 import com.wenjunhuang.codeepiphany.services.*
-import com.wenjunhuang.codeepiphany.services.http.HttpClientManager
 import com.wenjunhuang.codeepiphany.utils.actions.DataSink
 import com.wenjunhuang.codeepiphany.utils.competitiveCompanion.CCAction.{CC_ACTION_PROVIDER_KEY, CCActionProvider}
 import com.wenjunhuang.codeepiphany.utils.competitiveCompanion.startCCListening
@@ -39,7 +38,6 @@ import com.wenjunhuang.codeepiphany.utils.extensions.*
 import com.wenjunhuang.codeepiphany.utils.syntax.*
 import com.wenjunhuang.codeepiphany.utils.ui.UnauthenticatedView
 import com.wenjunhuang.codeepiphany.utils.AsyncAvatarLoader
-import com.wenjunhuang.codeepiphany.vfs.WebPreviewVirtualFile
 
 class CodeForcesChallengesView(private val myProject: Project) extends BaseChallengesView[CodeForcesUI] {
 
@@ -141,20 +139,12 @@ class CodeForcesChallengesView(private val myProject: Project) extends BaseChall
     override def action: () => Unit = { () =>
       AuthService.getInstance(myProject).getLoginUserInfo(CodeDojo.CodeForces) match {
         case Some(CodeForcesUserInfo(nickName, _)) =>
-          HttpClientManager
-            .getCookiesForHost(CodeDojo.CodeForces.domain)
-            .flatMap { cookies =>
-              IO.delay {
-                val file = new WebPreviewVirtualFile(
-                  s"https://codeforces.com/profile/${nickName}?mobile=true",
-                  CodeForces.domain.toString,
-                  cookies,
-                  CodeForces.show
-                )
-                WebPreviewVirtualFile.openEditor(file, myProject)
-              }.evalOnEDTWithWrite()
-            }
-            .unsafeRunAndForget()
+          IntelliJWebPreviewOpener.openInEditorAndForget(
+            myProject,
+            CodeDojo.CodeForces,
+            s"https://codeforces.com/profile/$nickName?mobile=true",
+            CodeForces.show
+          )
         case _ =>
       }
     }

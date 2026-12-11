@@ -1,63 +1,105 @@
 package com.wenjunhuang.codeepiphany.utils.jcef
 
-import cats.effect.{IO, Resource}
+import cats.effect.{ IO, Resource }
 import cats.syntax.all.*
-import com.intellij.openapi.project.Project
 import com.wenjunhuang.codeepiphany.services.http.HttpClientManager
-import com.wenjunhuang.codeepiphany.utils.*
+import com.wenjunhuang.codeepiphany.services.webview.WebViewRemoteRequest
 import com.wenjunhuang.codeepiphany.utils.extensions.*
-import com.wenjunhuang.codeepiphany.utils.jcef.CefRemoteRequestHandler.createResourceRequestHandler
 import com.wenjunhuang.codeepiphany.utils.syntax.*
 import fs2.concurrent.SignallingRef
-import org.cef.browser.{CefBrowser, CefFrame}
+import org.cef.browser.{ CefBrowser, CefFrame }
 import org.cef.callback.CefCallback
 import org.cef.handler.*
-import org.cef.misc.{BoolRef, IntRef, StringRef}
-import org.cef.network.{CefPostDataElement, CefRequest, CefResponse}
-import org.http4s.client.dsl.Http4sClientDsl
-import org.http4s.headers.{`Content-Length`, `Content-Type`}
-import org.http4s.{Headers, Method, Status, Uri}
-import org.typelevel.log4cats.{Logger, LoggerFactory}
+import org.cef.misc.{ BoolRef, IntRef, StringRef }
+import org.cef.network.{ CefPostDataElement, CefRequest, CefResponse }
+import org.http4s.{ Headers, Method, Request, Status }
+import org.http4s.headers.{ `Content-Length`, `Content-Type` }
+import org.typelevel.log4cats.{ Logger, LoggerFactory }
 
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util as ju
 import java.util.concurrent.ArrayBlockingQueue
 
-open class CefRemoteRequestHandler(
-  private val project: Project,
-  private val myFilter: (CefFrame, CefRequest) => Boolean = { (_, _) => true },
-  private val myHeaders: (CefRequest) => IO[Headers] = { _ => IO.pure(Headers.empty) }
-) extends CefRequestHandlerAdapter {
-  override def getResourceRequestHandler(
-    browser: CefBrowser,
+object CefRemoteRequestHandler {
+
+  def fromCallbacks(
+    shouldIntercept: WebViewRemoteRequest => Boolean,
+    rewriteRequest: WebViewRemoteRequest => IO[Request[IO]],
+    onMainFrameLinkClick: String => Unit
+  ): CefRequestHandlerAdapter =
+    new CefRequestHandlerAdapter {
+      override def onBeforeBrowse(
+        browser: CefBrowser,
+        frame: CefFrame,
+        request: CefRequest,
+        user_gesture: Boolean,
+        is_redirect: Boolean
+      ): Boolean = {
+        if frame.isMain && user_gesture && !is_redirect then
+          onMainFrameLinkClick(request.getURL)
+          true
+        else false
+      }
+
+      override def getResourceRequestHandler(
+        browser: CefBrowser,
+        frame: CefFrame,
+        request: CefRequest,
+        isNavigation: Boolean,
+        isDownload: Boolean,
+        requestInitiator: String,
+        disableDefaultHandling: BoolRef
+      ): CefResourceRequestHandler = {
+        toWebViewRemoteRequest(frame, request, includeBody = false) match {
+          case Right(remoteRequest) if shouldIntercept(remoteRequest) =>
+            createResourceRequestHandler(rewriteRequest)
+          case _ =>
+            null
+        }
+      }
+    }
+
+  private def toWebViewRemoteRequest(
     frame: CefFrame,
     request: CefRequest,
-    isNavigation: Boolean,
-    isDownload: Boolean,
-    requestInitiator: String,
-    disableDefaultHandling: BoolRef
-  ): CefResourceRequestHandler = {
-    if (myFilter(frame, request)) {
-      null
-    } else {
-      // If the URL matches the regex, we handle it locally
-      createResourceRequestHandler(project, myHeaders)
-    }
-  }
-}
+    includeBody: Boolean
+  ): Either[Throwable, WebViewRemoteRequest] =
+    Method.fromString(request.getMethod).map { method =>
+      val body =
+        if !includeBody then Array.emptyByteArray
+        else
+          request.getPostData match {
+            case null => Array.emptyByteArray
+            case postData =>
+              val bodyVector = new ju.Vector[CefPostDataElement](postData.getElementCount)
+              postData.getElements(bodyVector)
+              val output = new ByteArrayOutputStream()
+              bodyVector.forEach { elem =>
+                val buf = Array.ofDim[Byte](elem.getBytesCount)
+                elem.getBytes(buf.length, buf)
+                output.write(buf)
+              }
+              output.toByteArray
+          }
 
-object CefRemoteRequestHandler {
-  def createResourceRequestHandler(
-    project: Project,
-    createHeaders: CefRequest => IO[Headers] = { _ => IO.pure(Headers.empty) }
+      WebViewRemoteRequest(
+        method = method,
+        url = request.getURL,
+        headers = request.headers,
+        body = body,
+        isMainFrame = frame != null && frame.isMain
+      )
+    }
+
+  private def createResourceRequestHandler(
+    rewriteRequest: WebViewRemoteRequest => IO[Request[IO]]
   ): CefResourceRequestHandler =
     new CefResourceRequestHandlerAdapter {
       override def getResourceHandler(browser: CefBrowser, frame: CefFrame, request: CefRequest): CefResourceHandler = {
-        new CefResourceHandlerAdapter with Http4sClientDsl[IO] {
+        new CefResourceHandlerAdapter {
           @volatile
           var headers: Headers = Headers.empty
-          @volatile
           @volatile
           private var status: Status = Status.Ok
           @volatile
@@ -72,78 +114,64 @@ object CefRemoteRequestHandler {
           private val myLogger: Logger[IO] = LoggerFactory.getLogger[IO]
 
           override def processRequest(request: CefRequest, callback: CefCallback): Boolean =
-            Method.fromString(request.getMethod) match
-              case Left(e) => callback.cancel(); false
-              case Right(method) =>
-                val requestUrl     = request.getURL
-                val requestHeaders = request.headers
-                val body = request.getPostData match
-                  case null => Array.empty[Byte]
-                  case b =>
-                    val bodyVector = new ju.Vector[CefPostDataElement](b.getElementCount)
-                    b.getElements(bodyVector)
-                    val output = ByteArrayOutputStream()
-                    bodyVector.forEach { elem =>
-                      val buf = Array.ofDim[Byte](elem.getBytesCount)
-                      elem.getBytes(buf.length, buf)
-                      output.write(buf)
-                    }
-                    output.toByteArray
-
-                createHeaders(request).flatMap { extraHeaders =>
-                  HttpClientManager.getClient.use { client =>
-                    val h4sRequest =
-                      if (body.isEmpty) {
-                        method.apply(uri = Uri.unsafeFromString(requestUrl), headers = requestHeaders ++ extraHeaders)
-                      } else {
-                        method.apply(body = body, uri = Uri.unsafeFromString(requestUrl), headers = requestHeaders)
-                      }
-
-                    client
-                      .stream(h4sRequest)
-                      .map { response =>
-                        headers = response.headers
-                        status = response.status
-                        callback.Continue()
-                        response
-                      }
-                      .flatMap(response => response.body.chunkMin(4086))
-                      .evalTap(chunk =>
-                        IO.blocking {
-                          val buffer = chunk.toByteBuffer
-                          queue.put(buffer)
-
-                          readResponseCallback.foreach(_.Continue())
-                          readResponseCallback = None
+            toWebViewRemoteRequest(frame, request, includeBody = true) match {
+              case Left(_) =>
+                callback.cancel()
+                false
+              case Right(remoteRequest) =>
+                rewriteRequest(remoteRequest)
+                  .flatMap { h4sRequest =>
+                    HttpClientManager.getClient.use { client =>
+                      client
+                        .stream(h4sRequest)
+                        .map { response =>
+                          headers = response.headers
+                          status = response.status
+                          callback.Continue()
+                          response
                         }
-                      )
-                      .interruptWhen(signal)
-                      .onFinalizeCaseWeak { existCase =>
-                        done = true
-                        val callback = readResponseCallback
-                        readResponseCallback = None
-                        existCase match
-                          case Resource.ExitCase.Canceled =>
-                            callback.foreach(_.cancel())
-                            myLogger.info(s"Request ${method.name} $requestUrl is cancelled")
-                          case Resource.ExitCase.Errored(e) =>
-                            callback.foreach(_.cancel())
-                            myLogger.warn(e)(s"Failed to process ${method.name} $requestUrl")
-                          case Resource.ExitCase.Succeeded =>
-                            callback.foreach(_.Continue())
-                            myLogger.info(s"Request ${method.name} $requestUrl is completed")
-                      }
-                      .compile
-                      .drain
+                        .flatMap(response => response.body.chunkMin(4086))
+                        .evalTap(chunk =>
+                          IO.blocking {
+                            val buffer = chunk.toByteBuffer
+                            queue.put(buffer)
+
+                            readResponseCallback.foreach(_.Continue())
+                            readResponseCallback = None
+                          }
+                        )
+                        .interruptWhen(signal)
+                        .onFinalizeCaseWeak { existCase =>
+                          done = true
+                          val pendingCallback = readResponseCallback
+                          readResponseCallback = None
+                          existCase match {
+                            case Resource.ExitCase.Canceled =>
+                              pendingCallback.foreach(_.cancel())
+                              myLogger.info(s"Request ${remoteRequest.method.name} ${remoteRequest.url} is cancelled")
+                            case Resource.ExitCase.Errored(e) =>
+                              pendingCallback.foreach(_.cancel())
+                              myLogger.warn(e)(s"Failed to process ${remoteRequest.method.name} ${remoteRequest.url}")
+                            case Resource.ExitCase.Succeeded =>
+                              pendingCallback.foreach(_.Continue())
+                              myLogger.info(s"Request ${remoteRequest.method.name} ${remoteRequest.url} is completed")
+                          }
+                        }
+                        .compile
+                        .drain
+                    }
                   }
-                    .handleErrorWith(e =>
-                      myLogger.warn(e)(s"Failed to process request") *>
-                        IO.delay(callback.cancel())
-                    )
-                }
+                  .handleErrorWith(e =>
+                    myLogger.warn(e)("Failed to process request") *>
+                      IO.delay(callback.cancel())
+                  )
                   .unsafeRunAndForget()
 
                 true
+            }
+
+          override def cancel(): Unit =
+            signal.set(true).unsafeRunAndForget()
 
           override def getResponseHeaders(
             response: CefResponse,
@@ -164,13 +192,14 @@ object CefRemoteRequestHandler {
             bytesRead: IntRef,
             callback: CefCallback
           ): Boolean =
-            queue.peek() match
+            queue.peek() match {
               case null =>
                 bytesRead.set(0)
                 if done then false
-                else
+                else {
                   readResponseCallback = Some(callback)
                   true
+                }
               case head =>
                 val toRead = math.min(head.remaining(), bytesToRead)
                 head.get(dataOut, 0, toRead)
@@ -178,6 +207,7 @@ object CefRemoteRequestHandler {
                 if head.remaining() == 0 then queue.poll()
 
                 true
+            }
         }
       }
     }

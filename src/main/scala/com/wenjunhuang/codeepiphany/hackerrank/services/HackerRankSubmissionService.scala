@@ -1,149 +1,47 @@
 package com.wenjunhuang.codeepiphany.hackerrank.services
 
 import cats.effect.IO
-import cats.syntax.all.*
 import com.intellij.openapi.project.Project
-import com.wenjunhuang.codeepiphany.PluginBundle
-import com.wenjunhuang.codeepiphany.database.Tables.*
-import com.wenjunhuang.codeepiphany.hackerrank.models.{HackerRankContest, HackerRankSubmissionResponse}
-import com.wenjunhuang.codeepiphany.model.*
-import com.wenjunhuang.codeepiphany.model.CodeDojo.HackerRank
-import com.wenjunhuang.codeepiphany.model.SubmissionResult.Success
+import com.intellij.openapi.vfs.VirtualFile
+import com.wenjunhuang.codeepiphany.database.Tables.{
+  CHALLENGE,
+  CHALLENGE_LANGUAGE,
+  HACKERRANK_CHALLENGE,
+  HACKERRANK_SUBMISSION_CASE
+}
+import com.wenjunhuang.codeepiphany.hackerrank.models.{ HackerRankContest, HackerRankSubmissionResponse }
+import com.wenjunhuang.codeepiphany.model.{ CodeDojo, Language, LanguageVersion, SubmissionResult }
 import com.wenjunhuang.codeepiphany.model.newtypes.SubmissionId
-import com.wenjunhuang.codeepiphany.services.console.MessageSeg.Hyperlink
-import com.wenjunhuang.codeepiphany.services.http.HttpClientManager
-import com.wenjunhuang.codeepiphany.services.{BaseSubmissionService, ChallengeRepository, console}
+import com.wenjunhuang.codeepiphany.services.IntelliJWebPreviewOpener
+import com.wenjunhuang.codeepiphany.services.submission.{
+  IntelliJSubmissionPipeline,
+  SubmissionAdapter,
+  SubmissionUiPort,
+  SubmissionUpdate
+}
 import com.wenjunhuang.codeepiphany.settings.ChallengeSettings.ChallengeSettingsStateItem
 import com.wenjunhuang.codeepiphany.utils.IdGenerator
-import com.wenjunhuang.codeepiphany.utils.syntax.*
-import com.wenjunhuang.codeepiphany.vfs.WebPreviewVirtualFile
 import fs2.Stream
-import org.jooq.{DSLContext, Record}
+import org.jooq.{ DSLContext, Record }
 import org.typelevel.ci.CIString
 
 import scala.jdk.OptionConverters.*
 
-class HackerRankSubmissionService(project: Project) extends BaseSubmissionService(project, HackerRank) {
-  override type SubmissionRequest  = HRSubmissionRequest
-  override type SubmissionResponse = HackerRankSubmissionResponse
+final case class HackerRankSubmissionRequest(
+  contest: HackerRankContest,
+  language: Language,
+  languageVersion: LanguageVersion,
+  slug: String
+)
 
-  override protected def prepareSubmissionRequest(item: ChallengeSettingsStateItem): IO[HRSubmissionRequest] =
-    ChallengeRepository
-      .getInstance(myProject)
-      .getDSLContextResource
-      .use { client => IO.delay(queryChallengeBasicInfo(item, client)) }
+final class HackerRankSubmissionAdapter(api: HackerRankApi = HackerRankApi) extends SubmissionAdapter {
+  override type Request  = HackerRankSubmissionRequest
+  override type Response = HackerRankSubmissionResponse
 
-  override protected def updateSpecificSubmissionRecord(
-    dsl: DSLContext,
-    submissionId: SubmissionId,
-    response: HackerRankSubmissionResponse
-  ): SubmissionResponseInfo = {
+  override val codeDojo: CodeDojo = CodeDojo.HackerRank
+
+  override def prepareRequest(dsl: DSLContext, item: ChallengeSettingsStateItem): HackerRankSubmissionRequest =
     dsl
-      .deleteFrom(HACKERRANK_SUBMISSION_CASE)
-      .where(HACKERRANK_SUBMISSION_CASE.SUBMISSIONID.eq(submissionId.value))
-      .execute()
-
-    val result = toSubmissionResult(response.status)
-    val message =
-      if result == SubmissionResult.CompilationError then response.compileMessage.getOrElse(response.status)
-      else response.status
-    response.codecheckerSignal
-      .zip(response.codecheckerTime)
-      .zip(response.testcaseMessage)
-      .zip(response.testcaseStatus)
-      .map { case (((a, b), c), d) => (a, b, c, d) }
-      .zipWithIndex
-      .foreach { (item, index) =>
-        val (signal, time, message, status) = item
-        val testcaseRecord = dsl
-          .newRecord(HACKERRANK_SUBMISSION_CASE)
-          .setId(IdGenerator.nextId())
-          .setSubmissionid(submissionId.value)
-          .setTestcasemessage(message)
-          .setNum(index)
-          .setTestcasestatus(status)
-          .setCodecheckersignal(signal)
-          .setCodecheckertime(time.bigDecimal.floatValue())
-        testcaseRecord.store()
-      }
-    SubmissionResponseInfo(result, message, response.id.toString)
-  }
-
-  override protected def callApi(
-    basicInfo: HRSubmissionRequest,
-    processedCode: String
-  ): Stream[IO, HackerRankSubmissionResponse] = HackerRankApi.submitAnswer(
-    basicInfo.slug,
-    basicInfo.contest,
-    basicInfo.language,
-    basicInfo.languageVersion,
-    processedCode
-  )
-
-  override protected def reportSubmitResult(
-    basicInfo: SubmissionRequest,
-    submissionId: SubmissionId,
-    processedCode: String,
-    lastResponseInfo: SubmissionResponseInfo,
-    lastResponse: HackerRankSubmissionResponse
-  ): IO[Unit] = {
-    lastResponseInfo.result match
-      case Success =>
-        console.info(
-          project,
-          myCodeDojo,
-          PluginBundle.message("submission.passed"),
-          "\n",
-          Hyperlink(
-            PluginBundle.message("submissionResult.viewDetails"),
-            (project: Project) => {
-              HackerRankSubmissionService.showSubmissionDetails(
-                project,
-                basicInfo.contest match {
-                  case HackerRankContest.Master       => None
-                  case HackerRankContest.ProjectEuler => Some(HackerRankContest.ProjectEuler.slug)
-                },
-                basicInfo.slug,
-                lastResponseInfo.dojoSubmissionId
-              )
-            }
-          )
-        )
-      case _ =>
-        console.error(
-          project,
-          myCodeDojo,
-          Hyperlink(
-            PluginBundle.message("submissionResult.viewDetails"),
-            (project: Project) => {
-              HackerRankSubmissionService.showSubmissionDetails(
-                project,
-                basicInfo.contest match {
-                  case HackerRankContest.Master       => None
-                  case HackerRankContest.ProjectEuler => Some(HackerRankContest.ProjectEuler.slug)
-                },
-                basicInfo.slug,
-                lastResponseInfo.dojoSubmissionId
-              )
-            }
-          ),
-          "\n",
-          s"${lastResponseInfo.result.show}\n${lastResponseInfo.message}"
-        )
-  }
-
-  private def toSubmissionResult(status: String): SubmissionResult = {
-    val ci = CIString(status)
-    if ci.contains(CIString("Accepted")) then SubmissionResult.Success
-    else if ci.contains(CIString("Wrong Answer")) then SubmissionResult.Failure
-    else if ci.contains(CIString("Compilation error")) then SubmissionResult.CompilationError
-    else if ci.contains(CIString("Terminated due to timeout")) then SubmissionResult.Timeout
-    else if ci.contains(CIString("Processing")) then SubmissionResult.Processing
-    else if ci.contains(CIString("Runtime Error")) then SubmissionResult.RuntimeError
-    else SubmissionResult.Unknown
-  }
-  private def queryChallengeBasicInfo(item: ChallengeSettingsStateItem, client: DSLContext): HRSubmissionRequest = {
-    client
       .select(
         CHALLENGE.SLUG,
         HACKERRANK_CHALLENGE.CONTESTSLUG,
@@ -159,10 +57,65 @@ class HackerRankSubmissionService(project: Project) extends BaseSubmissionServic
       .fetchOptional()
       .toScala
       .flatMap(parseHackerRankRecord)
-      .getOrElse(throw new Exception("Cannot find data for file"))
+      .getOrElse(throw new IllegalStateException("HackerRank challenge data not found"))
+
+  override def submit(
+    request: HackerRankSubmissionRequest,
+    processedCode: String,
+    ui: SubmissionUiPort
+  ): Stream[IO, HackerRankSubmissionResponse] =
+    api.submitAnswer(
+      request.slug,
+      request.contest,
+      request.language,
+      request.languageVersion,
+      processedCode
+    )
+
+  override def persistResponse(
+    dsl: DSLContext,
+    submissionId: SubmissionId,
+    response: HackerRankSubmissionResponse
+  ): SubmissionUpdate = {
+    dsl
+      .deleteFrom(HACKERRANK_SUBMISSION_CASE)
+      .where(HACKERRANK_SUBMISSION_CASE.SUBMISSIONID.eq(submissionId.value))
+      .execute()
+
+    val result = HackerRankSubmissionAdapter.toSubmissionResult(response.status)
+    val message =
+      if result == SubmissionResult.CompilationError then
+        response.compileMessage.filter(_.nonEmpty).getOrElse(response.status)
+      else response.status
+
+    response.codecheckerSignal
+      .zip(response.codecheckerTime)
+      .zip(response.testcaseMessage)
+      .zip(response.testcaseStatus)
+      .map { case (((signal, time), tcMessage), status) => (signal, time, tcMessage, status) }
+      .zipWithIndex
+      .foreach { case ((signal, time, tcMessage, status), index) =>
+        val testcaseRecord = dsl
+          .newRecord(HACKERRANK_SUBMISSION_CASE)
+          .setId(IdGenerator.nextId())
+          .setSubmissionid(submissionId.value)
+          .setTestcasemessage(tcMessage)
+          .setNum(Int.box(index))
+          .setTestcasestatus(Int.box(status))
+          .setCodecheckersignal(Int.box(signal))
+          .setCodecheckertime(Float.box(time.bigDecimal.floatValue()))
+        testcaseRecord.store()
+      }
+
+    SubmissionUpdate(result, message, response.id.toString)
   }
 
-  private def parseHackerRankRecord(record: Record): Option[HRSubmissionRequest] = {
+  override def submissionDetailUrl(request: HackerRankSubmissionRequest, dojoSubmissionId: String): Option[String] =
+    Option.when(dojoSubmissionId.nonEmpty)(
+      HackerRankSubmissionAdapter.detailUrl(request.contest, request.slug, dojoSubmissionId)
+    )
+
+  private def parseHackerRankRecord(record: Record): Option[HackerRankSubmissionRequest] =
     for {
       challengeSlug <- Option(record.get(CHALLENGE.SLUG))
       contestSlug <- Option(record.get(HACKERRANK_CHALLENGE.CONTESTSLUG))
@@ -170,36 +123,58 @@ class HackerRankSubmissionService(project: Project) extends BaseSubmissionServic
       language <- Option(record.get(CHALLENGE_LANGUAGE.LANGUAGE))
         .flatMap(it => Language.fromCIString(CIString(it)))
       langVer <- Option(record.get(CHALLENGE_LANGUAGE.LANGUAGEVERSION))
-    } yield HRSubmissionRequest(contestSlug, language, LanguageVersion.fromString(langVer), challengeSlug)
-  }
-  case class HRSubmissionRequest(
-    contest: HackerRankContest,
-    language: Language,
-    languageVersion: LanguageVersion,
-    slug: String
-  )
+    } yield HackerRankSubmissionRequest(contestSlug, language, LanguageVersion.fromString(langVer), challengeSlug)
 }
+
+object HackerRankSubmissionAdapter {
+  def toSubmissionResult(status: String): SubmissionResult = {
+    val ci = CIString(status)
+    if ci.contains(CIString("Accepted")) then SubmissionResult.Success
+    else if ci.contains(CIString("Wrong Answer")) then SubmissionResult.Failure
+    else if ci.contains(CIString("Compilation error")) then SubmissionResult.CompilationError
+    else if ci.contains(CIString("Terminated due to timeout")) then SubmissionResult.Timeout
+    else if ci.contains(CIString("Processing")) then SubmissionResult.Processing
+    else if ci.contains(CIString("Runtime Error")) then SubmissionResult.RuntimeError
+    else SubmissionResult.Unknown
+  }
+
+  def detailUrl(contestSlug: Option[String], challengeSlug: String, submissionId: String): String =
+    contestSlug match {
+      case Some(slug) =>
+        s"https://${CodeDojo.HackerRank.domain.toString}/contests/$slug/challenges/$challengeSlug/submissions/code/$submissionId"
+      case None =>
+        s"https://${CodeDojo.HackerRank.domain.toString}/challenges/$challengeSlug/submissions/code/$submissionId"
+    }
+
+  def detailUrl(contest: HackerRankContest, challengeSlug: String, submissionId: String): String =
+    detailUrl(
+      contest match {
+        case HackerRankContest.Master       => None
+        case HackerRankContest.ProjectEuler => Some(HackerRankContest.ProjectEuler.slug)
+      },
+      challengeSlug,
+      submissionId
+    )
+}
+
+class HackerRankSubmissionService(project: Project, api: HackerRankApi = HackerRankApi) {
+  private val adapter = new HackerRankSubmissionAdapter(api)
+
+  def submitCode(vf: VirtualFile): IO[Unit] =
+    IntelliJSubmissionPipeline.submitVirtualFile(project, adapter, vf).void
+}
+
 object HackerRankSubmissionService {
   def showSubmissionDetails(
     project: Project,
     contestSlug: Option[String],
     challengeSlug: String,
     submissionId: String
-  ): Unit = {
-    val link = contestSlug match {
-      case Some(slug) =>
-        s"https://${CodeDojo.HackerRank.domain.toString}/contests/${slug}/challenges/${challengeSlug}/submissions/code/${submissionId}"
-      case None =>
-        s"https://${CodeDojo.HackerRank.domain.toString}/challenges/${challengeSlug}/submissions/code/${submissionId}"
-    }
-    HttpClientManager
-      .getCookiesForHost(CodeDojo.HackerRank.domain)
-      .flatMap { cookies =>
-        IO.delay {
-          val file = new WebPreviewVirtualFile(link, CodeDojo.HackerRank.domain.toString, cookies, submissionId)
-          WebPreviewVirtualFile.openEditor(file, project)
-        }.evalOnEDTWithWrite()
-      }
-      .unsafeRunAndForget()
-  }
+  ): Unit =
+    IntelliJWebPreviewOpener.openInEditorAndForget(
+      project,
+      CodeDojo.HackerRank,
+      HackerRankSubmissionAdapter.detailUrl(contestSlug, challengeSlug, submissionId),
+      submissionId
+    )
 }

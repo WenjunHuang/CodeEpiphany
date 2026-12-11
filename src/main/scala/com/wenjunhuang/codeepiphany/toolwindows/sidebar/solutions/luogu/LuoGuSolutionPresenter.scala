@@ -9,15 +9,15 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.ui.AnimatedIcon
 import com.intellij.ui.components.JBLabel
-import com.intellij.ui.jcef.{JBCefBrowser, JBCefCookie}
+import com.intellij.ui.jcef.JBCefCookie
 import com.intellij.util.ui.components.BorderLayoutPanel
 import com.wenjunhuang.codeepiphany.database.Tables.CHALLENGE
 import com.wenjunhuang.codeepiphany.model.CodeDojo
 import com.wenjunhuang.codeepiphany.model.CodeDojo.LuoGu
 import com.wenjunhuang.codeepiphany.model.newtypes.ChallengeId
 import com.wenjunhuang.codeepiphany.services.http.HttpClientManager
-import com.wenjunhuang.codeepiphany.services.{AuthService, ChallengeRepository}
-import com.wenjunhuang.codeepiphany.utils.isDebug
+import com.wenjunhuang.codeepiphany.services.webview.JcefBrowserFactory
+import com.wenjunhuang.codeepiphany.services.{ AuthService, ChallengeRepository }
 import com.wenjunhuang.codeepiphany.utils.syntax.*
 import com.wenjunhuang.codeepiphany.utils.ui.UnauthenticatedView
 import org.cef.browser.CefBrowser
@@ -32,7 +32,7 @@ class LuoGuSolutionPresenter(private val myChallengeId: ChallengeId, private val
   private val myLogger = LoggerFactory.getLogger[IO]
   private val myView   = new BorderLayoutPanel()
 
-  private val myBrowser = createBrowser()
+  private val myBrowser = JcefBrowserFactory.createBrowser()
 
   Disposer.register(myProject, this)
 
@@ -150,18 +150,6 @@ class LuoGuSolutionPresenter(private val myChallengeId: ChallengeId, private val
     } else {
       myView.addToCenter(new UnauthenticatedView(CodeDojo.LuoGu))
     }
-  }
-
-  private def createBrowser(): JBCefBrowser = {
-    val builder = JBCefBrowser.createBuilder()
-
-    if (isDebug) {
-      builder
-        .setOffScreenRendering(false)
-        .setEnableOpenDevToolsMenuItem(true)
-    } else builder.setOffScreenRendering(true)
-
-    builder.build()
   }
 
   override def dispose(): Unit = {

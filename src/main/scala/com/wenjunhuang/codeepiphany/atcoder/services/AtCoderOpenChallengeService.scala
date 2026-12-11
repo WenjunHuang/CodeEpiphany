@@ -16,8 +16,8 @@ import com.wenjunhuang.codeepiphany.database.tables.records.{
 import com.wenjunhuang.codeepiphany.model.newtypes.CodeDojoChallengeId
 import com.wenjunhuang.codeepiphany.model.{ ChallengeDifficulty, CodeDojo, Language, LanguageVersion }
 import com.wenjunhuang.codeepiphany.services.BaseOpenChallengeService
+import com.wenjunhuang.codeepiphany.services.template.ChallengeTemplateRenderer
 import com.wenjunhuang.codeepiphany.settings.dojo.BaseCodeDojoSettings
-import com.wenjunhuang.codeepiphany.utils.template.VelocityTool
 import org.jooq.DSLContext
 
 import com.wenjunhuang.codeepiphany.PluginBundle
@@ -43,7 +43,7 @@ class AtCoderOpenChallengeService(project: Project)
     )
     record.setDojo(CodeDojo.AtCoder.value)
     record.setDojoid(state.req.getProblemid)
-    record.setSlug(VelocityTool.slugify(state.req.getName))
+    record.setSlug(ChallengeTemplateRenderer.slugify(state.req.getName))
     record.setTitle(state.req.getName)
   }
 

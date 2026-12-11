@@ -2,18 +2,27 @@ package com.wenjunhuang.codeepiphany.editor
 
 import cats.effect.IO
 import cats.syntax.all.*
+import com.intellij.openapi.application.{ ApplicationManager, ModalityState }
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.vfs.{ VfsUtilCore, VirtualFile }
 import com.wenjunhuang.codeepiphany.PluginBundle
 import com.wenjunhuang.codeepiphany.atcoder.services.AtCoderSubmissionService
 import com.wenjunhuang.codeepiphany.codeforces.services.CodeForcesSubmissionService
 import com.wenjunhuang.codeepiphany.hackerrank.services.{ HackerRankEvaluationService, HackerRankSubmissionService }
 import com.wenjunhuang.codeepiphany.leetcode.services.{ LeetCodeEvaluationService, LeetCodeSubmissionService }
 import com.wenjunhuang.codeepiphany.luogu.services.LuoGuSubmissionService
-import com.wenjunhuang.codeepiphany.model.CodeDojo
+import com.wenjunhuang.codeepiphany.model.{ CodeDojo, Language }
 import com.wenjunhuang.codeepiphany.services.console
 import com.wenjunhuang.codeepiphany.services.console.showConsole
+import com.wenjunhuang.codeepiphany.services.runner.{
+  AcmLocalRunOutcome,
+  AcmLocalRunRequest,
+  AcmLocalTestRunner,
+  IntelliJAcmRunConfigLauncher
+}
 import com.wenjunhuang.codeepiphany.settings.ChallengeSettings
+import com.wenjunhuang.codeepiphany.utils.extensions.*
 import com.wenjunhuang.codeepiphany.utils.syntax.*
 import org.typelevel.log4cats.LoggerFactory
 
@@ -47,11 +56,74 @@ object services {
             case CodeDojo.LeetCode =>
               LeetCodeEvaluationService(project, CodeDojo.LeetCode).evaluateCode(vf, item.testCases.asScala.toList.some)
             case CodeDojo.CodeForces | CodeDojo.AtCoder | CodeDojo.LuoGu =>
-              IO.unit
+              val input = AcmLocalTestRunner.selectActiveTestCaseInput(
+                item.testCases.asScala.toList,
+                item.defaultTestCases.asScala.toList
+              )
+              runAcmLocalTestCase(vf, project, item.dojo, item.language, input).flatMap {
+                case AcmLocalRunOutcome.Executed(_) => IO.unit
+                case AcmLocalRunOutcome.UnsupportedDojoOrLanguage(_, lang) =>
+                  console.warn(project, item.dojo, PluginBundle.message("error.notSupportLanguage", lang.show, ""))
+                case AcmLocalRunOutcome.MissingIdePlugin(lang, configTypeId) =>
+                  console.warn(
+                    project,
+                    item.dojo,
+                    s"Local runner plugin ($configTypeId) is not installed for ${lang.show}."
+                  )
+              }
         case None => IO.unit
       }.handleErrorWith { e =>
         console.error(project, PluginBundle.message("test.code.error", e.getMessage))
       }
+  }
+
+  def runAcmLocalTestCase(
+    vf: VirtualFile,
+    project: Project,
+    codeDojo: CodeDojo,
+    language: Language,
+    input: String,
+    modalityState: ModalityState = ModalityState.defaultModalityState()
+  ): IO[AcmLocalRunOutcome] = {
+    val runner = IntelliJAcmRunConfigLauncher.runnerFor(project, () => modalityState)
+    for {
+      sourceCode <-
+        if language == Language.Java then IO.blocking(VfsUtilCore.loadText(vf)).map(Some(_))
+        else IO.pure(None)
+      request = AcmLocalRunRequest(
+        codeDojo = codeDojo,
+        language = language,
+        runConfigurationTitle = vf.getNameWithoutExtension,
+        sourceFilePath = vf.getPath,
+        stdinContent = input,
+        sourceCode = sourceCode
+      )
+      outcome <- runner.run(request)
+    } yield outcome
+  }
+
+  def runAcmLocalTestCaseFromDialog(
+    vf: VirtualFile,
+    project: Project,
+    codeDojo: CodeDojo,
+    language: Language,
+    input: String
+  ): Unit = {
+    val modalityState = ModalityState.current()
+    val fdm           = FileDocumentManager.getInstance()
+    if fdm.isFileModified(vf) then
+      Option(fdm.getDocument(vf)).foreach { doc =>
+        ApplicationManager.getApplication.runWriteAction(new Runnable {
+          override def run(): Unit = fdm.saveDocument(doc)
+        })
+      }
+
+    runAcmLocalTestCase(vf, project, codeDojo, language, input, modalityState)
+      .void
+      .handleErrorWith { e =>
+        console.error(project, codeDojo, PluginBundle.message("test.code.error", e.getMessage))
+      }
+      .unsafeRunAsBackgroundProgressCancellable(project, PluginBundle.message("background.runningTest"))
   }
 
   def submitCode(vf: VirtualFile, codeDojo: CodeDojo, project: Project): IO[Unit] = {

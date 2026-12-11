@@ -69,6 +69,8 @@ public class CodeEpiphanySettingsPanel extends SettingsUi<CodeEpiphanySettings.C
             settings.setDatabaseFolder(myDatabaseFolder.getText(), myProject());
             myProject().getMessageBus().syncPublisher(CodeEpiphanySettings.DATABASE_FOLDER_TOPIC())
                     .databaseFolderChanged(new File(myDatabaseFolder.getText()));
+        } else {
+            throw new ConfigurationException(validationInfos.get(0).message);
         }
 
     }

@@ -2,7 +2,6 @@ package com.wenjunhuang.codeepiphany.services
 
 import cats.data.ReaderT
 import cats.effect.IO
-import cats.implicits.*
 import cats.syntax.all.*
 import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.Project
@@ -20,16 +19,17 @@ import com.wenjunhuang.codeepiphany.services.file.{
   refreshAndFindFileByIoFile,
   saveTextWithConflictResolution
 }
+import com.wenjunhuang.codeepiphany.services.template.{ ChallengeTemplateRenderer, RenderedChallenge }
 import com.wenjunhuang.codeepiphany.settings.ChallengeSettings
 import com.wenjunhuang.codeepiphany.settings.ChallengeSettings.{ ChallengeSettingsStateItem, TestCase }
 import com.wenjunhuang.codeepiphany.settings.dojo.BaseCodeDojoSettings.LanguageSettingsState
 import com.wenjunhuang.codeepiphany.settings.dojo.BaseSettingsConfigurable
+import com.wenjunhuang.codeepiphany.utils.IdGenerator
 import com.wenjunhuang.codeepiphany.utils.syntax.*
-import com.wenjunhuang.codeepiphany.utils.template.VelocityUtils
-import com.wenjunhuang.codeepiphany.utils.{ FileUtils, IdGenerator }
 import org.jooq.DSLContext
 
 import java.io.File
+import java.nio.file.{ Files, InvalidPathException, Path }
 import scala.jdk.OptionConverters.*
 
 abstract class BaseOpenChallengeService[Req, Template: TestCasesHolder](
@@ -71,39 +71,29 @@ abstract class BaseOpenChallengeService[Req, Template: TestCasesHolder](
     } yield ()
   }
 
+  protected def templateRenderer: ChallengeTemplateRenderer = ChallengeTemplateRenderer.defaultRenderer()
+
   private def processChallenge(): ReaderT[IO, ServiceState, Unit] = {
     for {
-      state             <- ReaderT.ask[IO, ServiceState]
-      (filePaths, code) <- generateFileContent()
-      codeFile          <- createNewChallenge(buildFileObject(state.sourceFolder, filePaths, state.language), code)
-      _                 <- ReaderT.liftF(openTextEditor(codeFile, myProject))
+      state    <- ReaderT.ask[IO, ServiceState]
+      rendered <- generateFileContent()
+      codeFile <- createNewChallenge(rendered.filePath.resolveIn(state.sourceFolder), rendered.code)
+      _        <- ReaderT.liftF(openTextEditor(codeFile, myProject))
     } yield ()
   }
 
-  private def buildFileObject(sourceFolder: File, filePaths: List[String], language: Language): File = {
-    new File(
-      sourceFolder,
-      filePaths.mkString(start = "", sep = File.separator, end = s".${language.fileExt}")
-    ).getAbsoluteFile
-  }
-
-  private def generateFileContent(): ReaderT[IO, ServiceState, (List[String], String)] = {
+  private def generateFileContent(): ReaderT[IO, ServiceState, RenderedChallenge] = {
     for {
       state <- ReaderT.ask[IO, ServiceState]
       result <- ReaderT.liftF(
-        (
-          state.fileNameTemplate.value
-            .split("[\\\\/]")
-            .toList
-            .filterNot(_.isEmpty)
-            .map { path =>
-              VelocityUtils
-                .generateContent(path, state.language, state.template)
-                .map(FileUtils.sanitizeFilename compose StringUtil.trim)
-            }
-            .traverse(identity),
-          VelocityUtils.generateContent(state.codeTemplate.value, state.language, state.template)
-        ).mapN((_, _)).liftTo[IO]
+        templateRenderer
+          .renderChallenge(
+            fileNameTemplate = state.fileNameTemplate.value,
+            codeTemplate = state.codeTemplate.value,
+            language = state.language,
+            challenge = state.template
+          )
+          .liftTo[IO]
       )
     } yield result
   }
@@ -205,7 +195,7 @@ abstract class BaseOpenChallengeService[Req, Template: TestCasesHolder](
     for {
       setting <- IO.delay {
         findLanguageSetting(language, languageVersion) match
-          case Some(state) if isSettingsValid(state, language, languageVersion) =>
+          case Some(state) if BaseOpenChallengeService.isSettingsValid(state, language, languageVersion) =>
             state
           case _ =>
             handleInvalidSettings()
@@ -234,22 +224,35 @@ abstract class BaseOpenChallengeService[Req, Template: TestCasesHolder](
       ShowSettingsUtil.getInstance().showSettingsDialog(myProject, myConfigClass)
     }
   }
-
-  private def isSettingsValid(
-    state: LanguageSettingsState,
-    language: Language,
-    languageVersion: LanguageVersion
-  ): Boolean = {
-    state.sourceFolder.exists(it => File(it).isDirectory || File(it).mkdirs()) &&
-    state.language.contains(language) &&
-    state.languageVersion.contains(languageVersion) &&
-    state.fileNameTemplate.nonEmpty &&
-    state.codeTemplate.nonEmpty
-  }
 }
 
 object BaseOpenChallengeService {
   trait TestCasesHolder[F] {
     def getTestCases(template: F): List[TestCase]
+  }
+
+  /** Pure, side-effect-free validation of persisted language settings (never creates directories on disk). */
+  def isSettingsValid(
+    state: LanguageSettingsState,
+    language: Language,
+    languageVersion: LanguageVersion
+  ): Boolean = {
+    state.sourceFolder.exists(isValidSourceFolder) &&
+    state.language.contains(language) &&
+    state.languageVersion.contains(languageVersion) &&
+    state.fileNameTemplate.exists(_.trim.nonEmpty) &&
+    state.codeTemplate.exists(_.trim.nonEmpty)
+  }
+
+  def isValidSourceFolder(pathStr: String): Boolean = {
+    if pathStr == null || pathStr.trim.isEmpty then false
+    else
+      try {
+        var current = Path.of(pathStr).toAbsolutePath.normalize()
+        while current != null && !Files.exists(current) do current = current.getParent
+        current != null && Files.isDirectory(current)
+      } catch {
+        case _: InvalidPathException => false
+      }
   }
 }

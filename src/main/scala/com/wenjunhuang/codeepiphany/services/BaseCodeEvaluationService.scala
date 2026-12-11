@@ -2,10 +2,10 @@ package com.wenjunhuang.codeepiphany.services
 
 import cats.effect.IO
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.vfs.{VfsUtilCore, VirtualFile}
-import com.wenjunhuang.codeepiphany.model.{CodeDojo, Language, SubmissionResult}
-import com.wenjunhuang.codeepiphany.settings.ChallengeSettings
-import com.wenjunhuang.codeepiphany.settings.ChallengeSettings.{ChallengeSettingsStateItem, TestCase}
+import com.intellij.openapi.vfs.VirtualFile
+import com.wenjunhuang.codeepiphany.model.{ CodeDojo, SubmissionResult }
+import com.wenjunhuang.codeepiphany.services.submission.SubmissionCodeLoader
+import com.wenjunhuang.codeepiphany.settings.ChallengeSettings.{ ChallengeSettingsStateItem, TestCase }
 import fs2.Stream
 
 abstract class BaseCodeEvaluationService(protected val myProject: Project, protected val myCodeDojo: CodeDojo) {
@@ -13,15 +13,26 @@ abstract class BaseCodeEvaluationService(protected val myProject: Project, prote
   type EvaluationResponse
   protected case class EvaluationResponseInfo(result: SubmissionResult, message: String)
 
-  def evaluateCode(vf: VirtualFile, customTestCases: Option[List[TestCase]]): IO[Unit] = {
+  def evaluateCode(vf: VirtualFile, customTestCases: Option[List[TestCase]]): IO[Unit] =
+    SubmissionCodeLoader.loadFromVirtualFile(myProject, myCodeDojo, vf).flatMap { loaded =>
+      evaluateLoadedCode(loaded.item, loaded.processedCode, customTestCases)
+    }
+
+  def evaluateCode(
+    item: ChallengeSettingsStateItem,
+    readLocalCode: IO[String],
+    customTestCases: Option[List[TestCase]]
+  ): IO[Unit] =
     for {
-      item          <- findSettingItem(vf)
-      localCode     <- readLocalCode(vf)
-      processedCode <- extractCode(localCode, item.language)
-      request       <- prepareRequest(item, customTestCases)
-      _             <- executeEvaluation(request, processedCode, customTestCases)
+      _ <-
+        if item.dojo == myCodeDojo then IO.unit
+        else
+          IO.raiseError(
+            new IllegalAccessException(s"Challenge setting dojo ${item.dojo} does not match $myCodeDojo")
+          )
+      (_, processedCode) <- SubmissionCodeLoader.loadAndExtract(myCodeDojo, item.language, readLocalCode)
+      _                  <- evaluateLoadedCode(item, processedCode, customTestCases)
     } yield ()
-  }
 
   protected def prepareRequest(
     item: ChallengeSettingsStateItem,
@@ -40,10 +51,21 @@ abstract class BaseCodeEvaluationService(protected val myProject: Project, prote
     code: String,
     customTestCases: Option[List[TestCase]]
   ): IO[EvaluationResponseInfo]
+
   protected def reportEvaluationResult(
     lastResponseInfo: EvaluationResponseInfo,
     lastResponse: EvaluationResponse
   ): IO[Unit]
+
+  private def evaluateLoadedCode(
+    item: ChallengeSettingsStateItem,
+    processedCode: String,
+    customTestCases: Option[List[TestCase]]
+  ): IO[Unit] =
+    for {
+      request <- prepareRequest(item, customTestCases)
+      _       <- executeEvaluation(request, processedCode, customTestCases)
+    } yield ()
 
   private def executeEvaluation(
     request: EvaluationRequest,
@@ -57,23 +79,4 @@ abstract class BaseCodeEvaluationService(protected val myProject: Project, prote
       case None                                   => IO.unit
     }
   }
-
-  private def findSettingItem(vf: VirtualFile): IO[ChallengeSettingsStateItem] =
-    IO.delay {
-      val settings = ChallengeSettings.getInstance(myProject)
-      settings.findChallengeId(vf) match
-        case Some(item) if item.dojo == myCodeDojo => item
-        case _ => throw new IllegalAccessException(s"Cannot find setting for ${vf.getName}")
-    }
-
-  private def readLocalCode(vf: VirtualFile): IO[String] =
-    IO.blocking {
-      VfsUtilCore.loadText(vf)
-    }
-
-  private def extractCode(rawCode: String, language: Language): IO[String] =
-    IO.delay {
-      if myCodeDojo.requiresCodeRegionEnclosure then language.extractCodeFromRegion(rawCode)
-      else rawCode
-    }
 }

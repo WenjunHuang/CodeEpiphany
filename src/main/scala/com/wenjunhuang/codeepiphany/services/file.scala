@@ -39,7 +39,6 @@ object file {
         ).map { newName => File(file.getParentFile, s"${newName}${extWithDot}") }
       }
       else {
-        FileUtilRt.createParentDirs(file)
         Some(file)
       }
     }.evalOnEDTAny().flatMap {
@@ -49,13 +48,14 @@ object file {
   }
 
   private def saveTextToFile(file: File, content: String): IO[File] = {
-    Resource.make(IO.blocking(PrintWriter(file)))(writer => IO.blocking(writer.close())).use { writer =>
-      IO.blocking {
-        writer.write(content)
-        writer.flush()
-        file
+    IO.blocking(FileUtilRt.createParentDirs(file)) *>
+      Resource.make(IO.blocking(PrintWriter(file)))(writer => IO.blocking(writer.close())).use { writer =>
+        IO.blocking {
+          writer.write(content)
+          writer.flush()
+          file
+        }
       }
-    }
   }
 
   def refreshAndFindFileByIoFile(file: File): IO[VirtualFile] =

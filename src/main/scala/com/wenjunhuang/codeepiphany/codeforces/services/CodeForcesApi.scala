@@ -1,16 +1,15 @@
 package com.wenjunhuang.codeepiphany.codeforces.services
 
-import cats.effect.{IO, Temporal}
-import cats.effect.implicits.*
+import cats.effect.{ IO, Temporal }
 import cats.syntax.all.*
 import fs2.Stream
 import io.circe.optics.JsonPath
 import io.circe.parser.parse
-import java.time.{LocalDateTime, ZoneId}
+import java.time.{ LocalDateTime, ZoneId }
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import org.http4s.{Headers, Method, Uri, UrlForm}
-import org.http4s.client.{Client, UnexpectedStatus}
+import org.http4s.{ Headers, Method, Uri, UrlForm }
+import org.http4s.client.{ Client, UnexpectedStatus }
 import org.http4s.client.dsl.Http4sClientDsl
 import org.http4s.headers.Referer
 import org.http4s.implicits.uri
@@ -18,7 +17,7 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import org.typelevel.ci.CIString
 import retry.*
-import retry.ResultHandler.{noop, retryOnAllErrors}
+import retry.ResultHandler.{ noop, retryOnAllErrors }
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scodec.bits.ByteVector
@@ -27,8 +26,8 @@ import com.intellij.openapi.util.text.StringUtil
 
 import com.wenjunhuang.codeepiphany.codeforces.models.*
 import com.wenjunhuang.codeepiphany.codeforces.settings.CodeForcesSettingsConfigurable
-import com.wenjunhuang.codeepiphany.model.{ApiError, CodeDojo, SubmissionResult}
-import com.wenjunhuang.codeepiphany.services.http.HttpClientManager
+import com.wenjunhuang.codeepiphany.model.{ ApiError, CodeDojo, SubmissionResult }
+import com.wenjunhuang.codeepiphany.services.http.{ CookieStore, HttpClientManager }
 import com.wenjunhuang.codeepiphany.settings.ChallengeSettings.TestCase
 
 trait CodeForcesApi {
@@ -47,15 +46,20 @@ trait CodeForcesApi {
     problemsetName: Option[String],
     programTypeId: String,
     code: String,
-    getCSRFAndTurnstile: IO[(String, String,String,String)]
+    getCSRFAndTurnstile: IO[(String, String, String, String)]
   ): Stream[IO, CodeForcesSubmissionResponse]
 
   def getUserInfo: IO[CodeForcesUserInfo]
 }
 
-object CodeForcesApi extends CodeForcesApi with Http4sClientDsl[IO] {
+private final class HttpCodeForcesApi(
+  httpClientManager: HttpClientManager,
+  pollInterval: FiniteDuration
+) extends CodeForcesApi
+    with Http4sClientDsl[IO] {
+  require(pollInterval >= Duration.Zero, s"pollInterval must be non-negative, got $pollInterval")
 
-  private def useClient[A](fun: Client[IO] => IO[A]): IO[A] = HttpClientManager.getClient.use(fun)
+  private def useClient[A](fun: Client[IO] => IO[A]): IO[A] = httpClientManager.getClient.use(fun)
 
   override def getUserInfo: IO[CodeForcesUserInfo] = useClient { client =>
     client.expect[String](uri"https://codeforces.com/settings/general").flatMap { content =>
@@ -78,7 +82,7 @@ object CodeForcesApi extends CodeForcesApi with Http4sClientDsl[IO] {
   }
 
   override def getAllProblemSets: IO[List[(CodeForcesProblem, CodeForcesProblemStatistics)]] =
-    HttpClientManager.getClient.use { client =>
+    useClient { client =>
       import org.http4s.circe.CirceEntityCodec.*
 
       (
@@ -98,8 +102,8 @@ object CodeForcesApi extends CodeForcesApi with Http4sClientDsl[IO] {
       ).parMapN(_ ++ _)
     }
 
-  override def checkLogin(): IO[Boolean] = {
-    HttpClientManager.getClient.use { client =>
+  override def checkLogin(): IO[Boolean] =
+    useClient { client =>
       client
         .get(uri"https://codeforces.com/settings/general") { response =>
           response.body.compile.to(ByteVector).flatMap { content =>
@@ -108,13 +112,12 @@ object CodeForcesApi extends CodeForcesApi with Http4sClientDsl[IO] {
             else IO.pure(true)
           }
         }
-        .handleErrorWith { case status: UnexpectedStatus =>
+        .handleErrorWith { case _: UnexpectedStatus =>
           IO.pure(false)
         }
     }
-  }
 
-  override def getProblemTags: IO[List[String]] = HttpClientManager.getClient.use { client =>
+  override def getProblemTags: IO[List[String]] = useClient { client =>
     client.expect[String](uri"https://codeforces.com/problemset").flatMap { content =>
       IO.delay {
         Jsoup.parse(content).select("label._FilterByTagsFrame_addTagLabel option").asScala.toList.collect {
@@ -140,7 +143,7 @@ object CodeForcesApi extends CodeForcesApi with Http4sClientDsl[IO] {
     contestId: Long,
     index: String
   ): IO[Option[CodeForcesChallengeData]] =
-    HttpClientManager.getClient.use { client =>
+    useClient { client =>
       client.expect[String](Method.GET(createChallengeDataUrl(problemsetName, contestId, index))).map { content =>
         val jsoup = Jsoup.parse(content)
         jsoup.select("div#pageContent div.ttypography").asScala.toList.headOption.map { element =>
@@ -177,11 +180,9 @@ object CodeForcesApi extends CodeForcesApi with Http4sClientDsl[IO] {
           val l = line.select(".test-example-line, br").asScala.filterNot(_ == line)
           l.isEmpty
         }.map { el =>
-          val r = StringUtil.unescapeXmlEntities(el.html())
-          r
+          StringUtil.unescapeXmlEntities(el.html())
         }.mkString("\n")
     }
-
   }
 
   private def extractSubmissionResult(content: String): IO[CodeForcesSubmissionResponse] = {
@@ -236,15 +237,22 @@ object CodeForcesApi extends CodeForcesApi with Http4sClientDsl[IO] {
   private def getSubmitAnswerResult(
     oldResponse: CodeForcesSubmissionResponse,
     csrfToken: String
-  ): IO[CodeForcesSubmissionResponse] = {
-    HttpClientManager.getClient.use { client =>
+  ): IO[CodeForcesSubmissionResponse] =
+    useClient { client =>
       client
         .expect[String](
           Method
             .POST(
               uri"https://codeforces.com/data/submitSource"
-                .withQueryParam("rv", scala.util.Random.nextLong().toHexString.substring(0, 9)),
-              headers = Headers(Referer(Uri.unsafeFromString(s"https://${CodeDojo.CodeForces.domain}/contest/${oldResponse.problemContestIdIndex}/my")), "x-csrf-token" -> csrfToken)
+                .withQueryParam("rv", f"${scala.util.Random.nextLong()}%016x".substring(0, 9)),
+              headers = Headers(
+                Referer(
+                  Uri.unsafeFromString(
+                    s"https://${CodeDojo.CodeForces.domain}/contest/${oldResponse.problemContestIdIndex}/my"
+                  )
+                ),
+                "x-csrf-token" -> csrfToken
+              )
             )
             .withEntity(UrlForm("submissionId" -> oldResponse.submissionId.toString, "csrf_token" -> csrfToken))
         )
@@ -293,7 +301,6 @@ object CodeForcesApi extends CodeForcesApi with Http4sClientDsl[IO] {
             .liftTo[IO]
         }
     }
-  }
 
   override def submitAnswer(
     contestId: Long,
@@ -301,24 +308,24 @@ object CodeForcesApi extends CodeForcesApi with Http4sClientDsl[IO] {
     problemsetName: Option[String],
     programTypeId: String,
     code: String,
-    getCSRFAndTurnstile: IO[(String, String,String,String)]
+    getCSRFAndTurnstile: IO[(String, String, String, String)]
   ): Stream[IO, CodeForcesSubmissionResponse] =
     Stream
       .eval(getCSRFAndTurnstile)
-      .evalMap { case (csrfToken,turnstile, ftaa, bfaa) =>
+      .evalMap { case (csrfToken, turnstile, ftaa, bfaa) =>
         useClient { client =>
           client
             .expect[String](
               Method
                 .POST(problemsetName match {
-                  case None        =>
+                  case None =>
                     Uri.unsafeFromString(s"https://${CodeDojo.CodeForces.domain}/problemset/submit")
                   case Some(value) =>
                     Uri.unsafeFromString(s"https://${CodeDojo.CodeForces.domain}/problemsets/$value/submit")
                 })
                 .withEntity(
                   UrlForm(
-                    "turnstileToken" -> turnstile,
+                    "turnstileToken"        -> turnstile,
                     "cf-turnstile-response" -> turnstile,
                     "csrf_token"            -> csrfToken,
                     "ftaa"                  -> ftaa,
@@ -340,10 +347,10 @@ object CodeForcesApi extends CodeForcesApi with Http4sClientDsl[IO] {
       }
       .flatMap { case (csrfToken, response) =>
         Stream
-          .repeatEval(Temporal[IO].sleep(2.second))
+          .repeatEval(Temporal[IO].sleep(pollInterval))
           .evalScan(response) { (lastResponse, _) =>
             retryingOnErrors(getSubmitAnswerResult(lastResponse, csrfToken))(
-              RetryPolicies.exponentialBackoff(2.second),
+              RetryPolicies.exponentialBackoff(pollInterval),
               retryOnAllErrors(noop)
             )
           }
@@ -354,4 +361,51 @@ object CodeForcesApi extends CodeForcesApi with Http4sClientDsl[IO] {
           }
           .unNoneTerminate
       }
+}
+
+object CodeForcesApi extends CodeForcesApi {
+  val DefaultPollInterval: FiniteDuration = 2.seconds
+
+  private lazy val defaultInstance: CodeForcesApi = apply(HttpClientManager)
+
+  def apply(httpClientManager: HttpClientManager): CodeForcesApi =
+    apply(httpClientManager, DefaultPollInterval)
+
+  def apply(httpClientManager: HttpClientManager, pollInterval: FiniteDuration): CodeForcesApi =
+    new HttpCodeForcesApi(httpClientManager, pollInterval)
+
+  def apply(client: Client[IO], cookieStore: CookieStore): CodeForcesApi =
+    apply(client, cookieStore, DefaultPollInterval)
+
+  def apply(client: Client[IO], cookieStore: CookieStore, pollInterval: FiniteDuration): CodeForcesApi =
+    apply(HttpClientManager.fromClient(client, cookieStore), pollInterval)
+
+  override def getAllProblemSets: IO[List[(CodeForcesProblem, CodeForcesProblemStatistics)]] =
+    defaultInstance.getAllProblemSets
+
+  override def checkLogin(): IO[Boolean] =
+    defaultInstance.checkLogin()
+
+  override def getProblemTags: IO[List[String]] =
+    defaultInstance.getProblemTags
+
+  override def getChallengeData(
+    problemsetName: Option[String],
+    contestId: Long,
+    index: String
+  ): IO[Option[CodeForcesChallengeData]] =
+    defaultInstance.getChallengeData(problemsetName, contestId, index)
+
+  override def submitAnswer(
+    contestId: Long,
+    index: String,
+    problemsetName: Option[String],
+    programTypeId: String,
+    code: String,
+    getCSRFAndTurnstile: IO[(String, String, String, String)]
+  ): Stream[IO, CodeForcesSubmissionResponse] =
+    defaultInstance.submitAnswer(contestId, index, problemsetName, programTypeId, code, getCSRFAndTurnstile)
+
+  override def getUserInfo: IO[CodeForcesUserInfo] =
+    defaultInstance.getUserInfo
 }

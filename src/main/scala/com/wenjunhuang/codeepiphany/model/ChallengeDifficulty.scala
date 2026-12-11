@@ -62,7 +62,7 @@ object ChallengeDifficulty {
     s"${codeDojo.value}#$codeDojoValue"
 
   def decodeCodeDojoDefined(str: String): Option[(CodeDojo, String)] =
-    str.split("#").toList match
+    str.split("#", -1).toList match
       case codeDojo :: codeDojoValue :: Nil =>
         CodeDojo.fromCIString(CIString(codeDojo)).map((_, codeDojoValue))
       case _ => None

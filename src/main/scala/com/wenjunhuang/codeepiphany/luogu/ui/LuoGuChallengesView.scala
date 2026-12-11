@@ -23,7 +23,13 @@ import com.wenjunhuang.codeepiphany.luogu.settings.LuoGuSettings
 import com.wenjunhuang.codeepiphany.model.Actions.LUOGU_TITLE_TOOLBAR_GROUP
 import com.wenjunhuang.codeepiphany.model.CodeDojo
 import com.wenjunhuang.codeepiphany.model.CodeDojo.LuoGu
-import com.wenjunhuang.codeepiphany.services.{ console, AskForLoginResult, AuthService, BaseChallengesView }
+import com.wenjunhuang.codeepiphany.services.{
+  AskForLoginResult,
+  AuthService,
+  BaseChallengesView,
+  IntelliJWebPreviewOpener,
+  console
+}
 import com.wenjunhuang.codeepiphany.utils.actions.DataSink
 import com.wenjunhuang.codeepiphany.utils.extensions.*
 import com.wenjunhuang.codeepiphany.utils.syntax.*
@@ -31,9 +37,7 @@ import com.wenjunhuang.codeepiphany.utils.ui.UnauthenticatedView
 import com.wenjunhuang.codeepiphany.PluginBundle
 import com.wenjunhuang.codeepiphany.actions.UserAccountInfoAction.{ USER_ACCOUNT_INFO_KEY, UserInfoProvider }
 import com.wenjunhuang.codeepiphany.luogu.models.LuoGuUserInfo
-import com.wenjunhuang.codeepiphany.services.http.HttpClientManager
 import com.wenjunhuang.codeepiphany.utils.AsyncAvatarLoader
-import com.wenjunhuang.codeepiphany.vfs.WebPreviewVirtualFile
 
 class LuoGuChallengesView(private val myProject: Project) extends BaseChallengesView[LuoGuUI] {
 
@@ -125,20 +129,12 @@ class LuoGuChallengesView(private val myProject: Project) extends BaseChallenges
     override def action: () => Unit = { () =>
       AuthService.getInstance(myProject).getLoginUserInfo(CodeDojo.LuoGu) match {
         case Some(userInfo: LuoGuUserInfo) =>
-          HttpClientManager
-            .getCookiesForHost(CodeDojo.LuoGu.domain)
-            .flatMap { cookies =>
-              IO.delay {
-                val file = new WebPreviewVirtualFile(
-                  s"https://www.luogu.com.cn/user/${userInfo.uid}#practice",
-                  CodeDojo.LuoGu.domain.toString,
-                  cookies,
-                  CodeDojo.LuoGu.show
-                )
-                WebPreviewVirtualFile.openEditor(file, myProject)
-              }.evalOnEDTWithWrite()
-            }
-            .unsafeRunAndForget()
+          IntelliJWebPreviewOpener.openInEditorAndForget(
+            myProject,
+            CodeDojo.LuoGu,
+            s"https://www.luogu.com.cn/user/${userInfo.uid}#practice",
+            CodeDojo.LuoGu.show
+          )
         case _ =>
       }
     }
